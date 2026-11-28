@@ -345,6 +345,44 @@ with the formally relative `sigma/mu`, propagating the fitted mean and width
 errors independently, so JES non-closure is visible rather than absorbed into
 the smearing width.
 
+The section "Per-sample factorised JES/JER parametrisation for the producer" of the
+same notebook (`GENERATOR = 'pythia_cp5'` selects Official PYTHIA8 CP5, pp) derives
+the MC JES and JER that `processForestSimple.C` uses for smearing, for every sample
+(embedding and PYTHIA in both directions, and CP5 pp). The implementation is
+`python/jes_jer_eta.py`, with figures from `python/jes_jer_eta_plots.py`.
+
+- **Estimator and base.** Gaussian core within ±2 RMS of
+  `hRecoInclusiveJetJESPtEta` (ref pT, lab-frame unflipped ref eta). The base in
+  |eta| < 0.8 uses the N-S-C form for JER and a quadratic in ln pT for JES.
+- **JER eta factor.** gaus + gaus + pol2 plus a symmetric exponential edge term
+  above |eta| ≈ 2.5, fitted per producer pT slice to curves normalised to a mean
+  of 1 in |eta| < 0.8.
+- **JES eta factor.** pol4 plus the same edge term, from one fit over all slices
+  with coefficients quadratic in ln pT (no spikes or dips).
+- **Application.** Applied for |eta| ≤ 3, interpolated in ln pT between slice mean
+  pT values, pT clamped to [30.5, 800] GeV. No extrapolation: pT is capped per eta
+  at the last populated slice (eta factor only; the central base is measured to 800 GeV).
+  The edge term is kept in all slices: its unconstrained part is never evaluated
+  (`EDGE_PT_MAX` can switch it off above a pT threshold). Known limitation: the base is about 6% narrow at 30-40 GeV
+  (pT-hat turn-on region).
+- **Outputs.** One `jesJerEta_<sample>.root` per sample under `output/jes_jer_eta/<date>/`
+  (copy it to `aux_files/pPb_8160/smeared_gen/` for production); the producer records
+  the loaded file and its input MD5 in the `jesJerParametrisation` TNamed.
+- **Gaussian versus Crystal Ball.** A double-sided Crystal Ball comparison
+  documents why the Gaussian core is the nominal width.
+- **Inputs.** The section reads the original merged outputs given by
+  `JES_JER_ETA_INPUT_BASE` (default `BASE_DIR`), because the reusable caches are not
+  refreshed automatically after reprocessing.
+
+Use `notebooks/03_mc_jet_smearing_effect.ipynb` to compare, at inclusive-jet level,
+reco, gen, and gen smeared with that MC JES and JER (`hGenInclusiveJetSmearedJesPtEta{CM,Lab}`):
+- pT spectra in `ETA_RANGES_FOR_PT`;
+- eta distributions and forward/backward ratios in `TEST_SINGLE_JET_PT_BINS`;
+- for each, overlays and ratios to reco.
+
+`FRAME` selects CM or flipped lab. In the lab frame the legacy
+`hGenInclusiveJetDefExtraPtEtaFlipped` (no JES; scaled by 1/10) can be overlaid.
+
 Use `notebooks/02_mc_jet_JEC_check.ipynb` to compare raw and JEC-corrected MC
 inclusive-jet eta projections in configurable pT intervals. Each raw or
 corrected histogram is projected in its own pT coordinate, exposing the bin

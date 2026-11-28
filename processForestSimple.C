@@ -23,6 +23,7 @@
 #include "TTree.h"
 #include "TLeaf.h"
 #include "TNamed.h"
+#include "TVectorD.h"
 #include "TString.h"
 #include "THnSparse.h"
 
@@ -135,6 +136,8 @@ UInt_t run;
 UInt_t lumi;
 ULong64_t evt;
 float eventRho{0.f};
+// "path; version; input md5" of the loaded JES/JER parametrisation, written to MC outputs.
+std::string gJesJerParametrisationProvenance{};
 
 // Skim/event filter variables
 int pBeamScrapingFilter;
@@ -192,6 +195,126 @@ enum class JERSmearingMode : int {
     Hybrid = 0,
     Stochastic = 1,
     TruthToPseudoReco = 2
+};
+
+//________________
+// Factorised MC JES and JER per sample (hist_analysis/python/jes_jer_eta.py, which this mirrors):
+//   JER(pT,eta) = fJERBase(pTc) * f_JER(eta; pT),  JES(pT,eta) = fJESBase(pTc) * f_JES(eta; pT),
+// pTc = pT clamped to vPtClamp. f: slice curves f{JER,JES}VsEta_<i>, interpolated linearly in ln pT
+// between the slice mean pT values (vSlicePtMean), with pT further capped per eta at vPtMax
+// (linear in eta between vPtMaxEta) and each curve evaluated with eta clamped to its populated
+// range [vSliceEtaLow_i, vSliceEtaHigh_i]; |eta| clamped to vEtaClamp. Eta is the detector
+// (lab, unflipped) eta of the jet; pT is the jet pT the caller evaluates at.
+class JESJERParametrisation {
+    public:
+        explicit JESJERParametrisation(const std::string &path) : fPath(path) {
+            std::unique_ptr<TFile> file(TFile::Open(path.c_str(), "READ"));
+            if (!file || file->IsZombie()) {
+                throw std::runtime_error("JESJERParametrisation: cannot open " + path);
+            }
+            auto vector = [&](const char *name) {
+                auto *v = dynamic_cast<TVectorD *>(file->Get(name));
+                if (!v) throw std::runtime_error(std::string("JESJERParametrisation: missing ") + name + " in " + path);
+                return std::vector<double>(v->GetMatrixArray(), v->GetMatrixArray() + v->GetNrows());
+            };
+            auto function = [&](const std::string &name) {
+                auto *f = dynamic_cast<TF1 *>(file->Get(name.c_str()));
+                if (!f) throw std::runtime_error("JESJERParametrisation: missing " + name + " in " + path);
+                std::unique_ptr<TF1> copy(static_cast<TF1 *>(f->Clone((name + "_" + std::to_string(fInstance)).c_str())));
+                return copy;
+            };
+            fInstance = ++instanceCounter();
+            fSlicePtMean = vector("vSlicePtMean");
+            fSliceEtaLow = vector("vSliceEtaLow");
+            fSliceEtaHigh = vector("vSliceEtaHigh");
+            fPtMaxEta = vector("vPtMaxEta");
+            fPtMax = vector("vPtMax");
+            const std::vector<double> ptClamp = vector("vPtClamp");
+            fEtaClamp = vector("vEtaClamp").at(0);
+            if (ptClamp.size() != 2 || fSlicePtMean.size() < 2 || fPtMaxEta.size() != fPtMax.size() ||
+                fSliceEtaLow.size() != fSlicePtMean.size() || fSliceEtaHigh.size() != fSlicePtMean.size()) {
+                throw std::runtime_error("JESJERParametrisation: inconsistent vectors in " + path);
+            }
+            fPtLow = ptClamp[0];
+            fPtHigh = ptClamp[1];
+            fJERBase = function("fJERBase");
+            fJESBase = function("fJESBase");
+            for (size_t i = 0; i < fSlicePtMean.size(); ++i) {
+                fJERVsEta.push_back(function("fJERVsEta_" + std::to_string(i)));
+                fJESVsEta.push_back(function("fJESVsEta_" + std::to_string(i)));
+            }
+            // Refuse a parametrisation that is not positive and finite on its whole domain.
+            for (int i = 0; i <= 40; ++i) {
+                const double pt = fPtLow * std::pow(fPtHigh / fPtLow, i / 40.);
+                for (int k = 0; k <= 60; ++k) {
+                    const double eta = -fEtaClamp + 2. * fEtaClamp * k / 60.;
+                    const double r = jer(pt, eta, true), s = jes(pt, eta);
+                    if (!(std::isfinite(r) && r > 0. && std::isfinite(s) && s > 0.)) {
+                        throw std::runtime_error("JESJERParametrisation: non-positive JES/JER in " + path);
+                    }
+                }
+            }
+            if (auto *version = dynamic_cast<TNamed *>(file->Get("version"))) fVersion = version->GetTitle();
+            if (auto *md5 = dynamic_cast<TNamed *>(file->Get("provenance_input_md5"))) fInputMd5 = md5->GetTitle();
+        }
+
+        double jer(const double pt, const double eta, const bool useEtaDependence) const {
+            const double base = fJERBase->Eval(clampPt(pt));
+            return useEtaDependence ? base * factor(fJERVsEta, pt, eta) : base;
+        }
+
+        double jes(const double pt, const double eta) const {
+            return fJESBase->Eval(clampPt(pt)) * factor(fJESVsEta, pt, eta);
+        }
+
+        const std::string &path() const { return fPath; }
+        const std::string &version() const { return fVersion; }
+        const std::string &inputMd5() const { return fInputMd5; }
+
+    private:
+        static int &instanceCounter() { static int counter{0}; return counter; }
+
+        double clampPt(const double pt) const { return std::min(std::max(pt, fPtLow), fPtHigh); }
+
+        double ptCap(const double eta) const {
+            if (eta <= fPtMaxEta.front()) return fPtMax.front();
+            if (eta >= fPtMaxEta.back()) return fPtMax.back();
+            const size_t hi = std::upper_bound(fPtMaxEta.begin(), fPtMaxEta.end(), eta) - fPtMaxEta.begin();
+            const size_t lo = hi - 1;
+            const double w = (eta - fPtMaxEta[lo]) / (fPtMaxEta[hi] - fPtMaxEta[lo]);
+            return (1. - w) * fPtMax[lo] + w * fPtMax[hi];
+        }
+
+        double factor(const std::vector<std::unique_ptr<TF1>> &curves, const double pt, const double etaIn) const {
+            if (!std::isfinite(pt) || !std::isfinite(etaIn)) return std::numeric_limits<double>::quiet_NaN();
+            const double eta = std::min(std::max(etaIn, -fEtaClamp), fEtaClamp);
+            const double x = std::log(std::min(clampPt(pt), ptCap(eta)));
+            const size_t n = fSlicePtMean.size();
+            // hi = clip(searchsorted(xs, x, 'right'), 1, n-1), as in the Python twin.
+            size_t hi = 0;
+            while (hi < n && std::log(fSlicePtMean[hi]) <= x) ++hi;
+            hi = std::min(std::max<size_t>(hi, 1), n - 1);
+            const size_t lo = hi - 1;
+            const double xLo = std::log(fSlicePtMean[lo]);
+            const double xHi = std::log(fSlicePtMean[hi]);
+            const double w = std::min(std::max((x - xLo) / (xHi - xLo), 0.), 1.);
+            auto value = [&](const size_t j) {
+                const double e = std::min(std::max(eta, fSliceEtaLow[j]), fSliceEtaHigh[j]);
+                return curves[j]->Eval(e);
+            };
+            return (1. - w) * value(lo) + w * value(hi);
+        }
+
+        std::string fPath;
+        std::string fVersion{"unknown"};
+        std::string fInputMd5{"unknown"};
+        int fInstance{0};
+        double fPtLow{30.5};
+        double fPtHigh{800.};
+        double fEtaClamp{3.};
+        std::vector<double> fSlicePtMean, fSliceEtaLow, fSliceEtaHigh, fPtMaxEta, fPtMax;
+        std::unique_ptr<TF1> fJERBase, fJESBase;
+        std::vector<std::unique_ptr<TF1>> fJERVsEta, fJESVsEta;
 };
 
 //________________
@@ -275,6 +398,7 @@ class JERSmearingHelper {
         // Fractional MC resolution sigma(pT)/pT, distinct from the data/MC SF.
         // Clamp the evaluation point, not the jet momentum, to the fit domain.
         double resolution(const float pt, const float eta, const bool useEtaDependence) const {
+            if (fParametrisation) return fParametrisation->jer(pt, eta, useEtaDependence);
             if ( !fJERSmearFuncVsPt ) {
                 throw std::runtime_error("JERSmearingHelper: JER smearing function not set.");
             }
@@ -351,6 +475,22 @@ class JERSmearingHelper {
             return static_cast<float>(smearedPt);
         }
 
+        /// Load the per-sample factorised JES/JER (replaces the built-in base TF1 and eta factors).
+        void setParametrisation(std::unique_ptr<JESJERParametrisation> parametrisation) {
+            fParametrisation = std::move(parametrisation);
+        }
+        const JESJERParametrisation *parametrisation() const { return fParametrisation.get(); }
+
+        /// MC-level pseudo-reco from truth with the MC JES and eta-dependent JER (no data/MC SF):
+        /// pT * (JES + normal * JER). Requires a loaded parametrisation.
+        float smearTruthMomentumWithJes(const float refPt, const float eta, const double normal) const {
+            if (!fParametrisation) throw std::runtime_error("JERSmearingHelper: no JES/JER parametrisation loaded");
+            const double smearedPt = refPt * (fParametrisation->jes(refPt, eta) +
+                                              normal * fParametrisation->jer(refPt, eta, true));
+            if (!std::isfinite(smearedPt) || smearedPt <= 0.) return refPt;
+            return static_cast<float>(smearedPt);
+        }
+
         float smearTruthMomentum(const float refPt, const float eta, const double scaleFactor,
                                  const bool useEtaDependence, const double normal) const {
             const double smearedPt = refPt * (1.0 + normal * scaleFactor * resolution(refPt, eta, useEtaDependence));
@@ -359,6 +499,8 @@ class JERSmearingHelper {
         }
 
     private:
+        // Per-sample factorised JES/JER (MC); when set, resolution() uses it exclusively.
+        std::unique_ptr<JESJERParametrisation> fParametrisation;
         // JER as a function of pt for -0.8 < eta < 0.8
         std::unique_ptr<TF1> fJERSmearFuncVsPt;
         // Vector to hold JER smearing functions for different pt and eta ranges
@@ -564,6 +706,12 @@ struct Histograms {
 
     std::unique_ptr<TH2D> hGenInclusiveJetDefPtEtaFlipped;
     std::unique_ptr<TH2D> hGenInclusiveJetDefExtraPtEtaFlipped;
+    // Gen jets smeared with the MC JES and eta-dependent JER (no data/MC SF), all gen jets,
+    // 10 replicas per jet at weight/10 (directly comparable with hGenInclusiveJetPtEta*).
+    std::unique_ptr<TH3D> hGenInclusiveJetJESSmearedJesPtEta;
+    std::unique_ptr<TH2D> hGenInclusiveJetSmearedJesPtEtaLabUnflipped;
+    std::unique_ptr<TH2D> hGenInclusiveJetSmearedJesPtEtaLab;
+    std::unique_ptr<TH2D> hGenInclusiveJetSmearedJesPtEtaCM;
     std::unique_ptr<TH2D> hGenInclusiveJetDefDoublePtEtaFlipped;
     std::unique_ptr<TH2D> hGenInclusiveJetDefNinetyPtEtaFlipped;
 
@@ -1184,6 +1332,27 @@ void createHistograms(Histograms &hs, const bool &isMc = false) {
                                                 nJetPtBins, jetPtBins[0], jetPtBins[1],
                                                 nJetEtaBins, jetEtaBins[0], jetEtaBins[1]);
         hs.hGenInclusiveJetPtEtaCM->Sumw2();
+        hs.hGenInclusiveJetJESSmearedJesPtEta = std::make_unique<TH3D>("hGenInclusiveJetJESSmearedJesPtEta",
+                                                "Gen jet smeared with MC JES and #eta-dependent JER;p_{T}^{gen.smeared}/p_{T};p_{T}^{gen} (GeV);#eta",
+                                                nJetJESBins, jetJESBins[0], jetJESBins[1],
+                                                nJetPtBins, jetPtBins[0], jetPtBins[1],
+                                                nJetEtaBins, jetEtaBins[0], jetEtaBins[1]);
+        hs.hGenInclusiveJetJESSmearedJesPtEta->Sumw2();
+        hs.hGenInclusiveJetSmearedJesPtEtaLabUnflipped = std::make_unique<TH2D>("hGenInclusiveJetSmearedJesPtEtaLabUnflipped",
+                                                "Gen jet smeared with MC JES and JER, #eta (lab frame, unflipped) vs p_{T};p_{T}^{gen.smeared} (GeV);#eta",
+                                                nJetPtBins, jetPtBins[0], jetPtBins[1],
+                                                nJetEtaBins, jetEtaBins[0], jetEtaBins[1]);
+        hs.hGenInclusiveJetSmearedJesPtEtaLabUnflipped->Sumw2();
+        hs.hGenInclusiveJetSmearedJesPtEtaLab = std::make_unique<TH2D>("hGenInclusiveJetSmearedJesPtEtaLab",
+                                                "Gen jet smeared with MC JES and JER, #eta (lab frame) vs p_{T};p_{T}^{gen.smeared} (GeV);#eta",
+                                                nJetPtBins, jetPtBins[0], jetPtBins[1],
+                                                nJetEtaBins, jetEtaBins[0], jetEtaBins[1]);
+        hs.hGenInclusiveJetSmearedJesPtEtaLab->Sumw2();
+        hs.hGenInclusiveJetSmearedJesPtEtaCM = std::make_unique<TH2D>("hGenInclusiveJetSmearedJesPtEtaCM",
+                                                "Gen jet smeared with MC JES and JER, #eta (CM frame) vs p_{T};p_{T}^{gen.smeared} (GeV);#eta_{CM}",
+                                                nJetPtBins, jetPtBins[0], jetPtBins[1],
+                                                nJetEtaBins, jetEtaBins[0], jetEtaBins[1]);
+        hs.hGenInclusiveJetSmearedJesPtEtaCM->Sumw2();
         for (int iShift{0}; iShift < nEtaShifts; ++iShift) {
             hs.hGenInclusiveJetEtaCMShiftedUnweighted[iShift] = std::make_unique<TH1D>(Form("hGenInclusiveJetEtaCMShiftedUnweighted_%d", iShift), 
                                                 Form("Gen jet #eta (CM frame, shifted by %.3f, unweighted);#eta_{CM};dN/d#eta_{CM}", etaShift[iShift]), 
@@ -2597,7 +2766,8 @@ void calculateScaleSmearing(float &ptDef, const float &eta) {
 
 //________________
 void processGenJets(const bool isPp, const bool &isPbGoing, const bool &isMc, const double &weight,
-                    std::vector<GenJet> &genJets, Histograms &hs, const double &ptHat) {
+                    std::vector<GenJet> &genJets, Histograms &hs, const double &ptHat,
+                    const JERSmearingHelper *jerHelper = nullptr) {
 
     float genJetEtaLabFlipped{0.};
     float genJetEtaCM{0.};
@@ -2623,6 +2793,29 @@ void processGenJets(const bool isPp, const bool &isPbGoing, const bool &isMc, co
         hs.hGenInclusiveJetPtEtaStdBins->Fill(pt, genJet.eta, weight);
         hs.hGenInclusiveJetPtPtHat->Fill(pt, ptHat, weight);
     } // for (const auto &genJet : genJets)
+
+    // Gen jets smeared with the MC JES and eta-dependent JER (factorised per-sample
+    // parametrisation). Every gen jet, kSmearedJesReplicas replicas at weight/replicas.
+    // Random stream: hash round 4e6 + replica*nJets + jet index (distinct from other streams).
+    if (jerHelper && jerHelper->parametrisation() && hs.hGenInclusiveJetSmearedJesPtEtaLab) {
+        constexpr int kSmearedJesReplicas = 10;
+        constexpr int kSmearedJesRoundOffset = 4000000;
+        const double replicaWeight = weight / kSmearedJesReplicas;
+        const int nJets = static_cast<int>(genJets.size());
+        for (int iRep = 0; iRep < kSmearedJesReplicas; ++iRep) {
+            for (int iJet = 0; iJet < nJets; ++iJet) {
+                const auto &genJet = genJets[iJet];
+                const double normal = jerHelper->normalDeviate(genJet.pt, genJet.eta, eventRho, run, lumi, evt,
+                                                               kSmearedJesRoundOffset + iRep * nJets + iJet);
+                const float smearedPt = jerHelper->smearTruthMomentumWithJes(genJet.pt, genJet.eta, normal);
+                hs.hGenInclusiveJetJESSmearedJesPtEta->Fill(smearedPt / genJet.pt, genJet.pt, genJet.eta, replicaWeight);
+                hs.hGenInclusiveJetSmearedJesPtEtaLabUnflipped->Fill(smearedPt, genJet.eta, replicaWeight);
+                hs.hGenInclusiveJetSmearedJesPtEtaLab->Fill(smearedPt, etaLab(genJet.eta, isPbGoing, isMc, isPp), replicaWeight);
+                hs.hGenInclusiveJetSmearedJesPtEtaCM->Fill(smearedPt,
+                    etaCM(genJet.eta, analysis_contract::kNominalEtaShift, isPbGoing, isMc, isPp), replicaWeight);
+            }
+        }
+    }
 
     // Let's do a little cleanup of the genJets vector
     // for (auto it = genJets.begin(); it != genJets.end(); ) {
@@ -3901,6 +4094,9 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
                "truth/miss axes=genPt,genEta,truthCategory; preserve coordinate flow bins"));
         writeChecked(TNamed("jerSmearingMode", jerModeName));
         writeChecked(TNamed("useEtaDependentJER", useEtaDependentJER ? "true" : "false"));
+        if (!gJesJerParametrisationProvenance.empty()) {
+            writeChecked(TNamed("jesJerParametrisation", gJesJerParametrisationProvenance.c_str()));
+        }
     }
 
     //
@@ -3931,6 +4127,10 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
         writeChecked(*hs.hGenInclusiveJetPtEtaLabUnflipped);
         writeChecked(*hs.hGenInclusiveJetPtEtaLab);
         writeChecked(*hs.hGenInclusiveJetPtEtaCM);
+        writeChecked(*hs.hGenInclusiveJetJESSmearedJesPtEta);
+        writeChecked(*hs.hGenInclusiveJetSmearedJesPtEtaLabUnflipped);
+        writeChecked(*hs.hGenInclusiveJetSmearedJesPtEtaLab);
+        writeChecked(*hs.hGenInclusiveJetSmearedJesPtEtaCM);
         for (int iShift = 0; iShift < nEtaShifts; ++iShift) {
             writeChecked(*hs.hGenInclusiveJetEtaCMShiftedUnweighted[iShift]);
             writeChecked(*hs.hGenInclusiveJetEtaCMShifted[iShift]);
@@ -4192,97 +4392,19 @@ void processEvents(const bool isPp, const bool &isPbGoing, const bool &isMc, con
     // JER smearing helper for calculating the smearing factor based on eta and pT
     auto fJerSmearingHelper = std::make_unique<JERSmearingHelper>();
 
-    auto fJERSmearVsEtaFunc_pt_30_50 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_30_50", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_50_80 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_50_80", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_80_100 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_80_100", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_100_120 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_100_120", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_120_150 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_120_150", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_150_180 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_150_180", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_180_220 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_180_220", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_220_280 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_220_280", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_280_350 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_280_350", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_350_450 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_350_450", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_450_540 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_450_540", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-    auto fJERSmearVsEtaFunc_pt_540_8160 = std::make_unique<TF1>("fJERSmearVsEtaFunc_pt_540_8160", "gaus(0) + gaus(3) + pol2(6)", -2.8, 2.8);
-
+    // MC JES/JER: per-sample factorised parametrisation derived in 02_mc_jet_JES_JER.ipynb
+    // (hist_analysis/python/jes_jer_eta.py). It replaces the former built-in base TF1 and
+    // gaus+gaus+pol2 eta factors (see git history) for all MC samples.
+    std::string jesJerParametrisationPath{"none (data)"};
     if (isMc) {
-        if (isPythia) {
-            if (isPbGoing) {
-                fJerSmearingHelper->setJERSmearingFuncVsPtParams(0.04360, 0.81815); // -0.8 < eta < 0.8, 30 < pt (GeV) < 800
-                fJERSmearVsEtaFunc_pt_30_50->SetParameters(0.297573, -1.45445, 0.280701, 0.322475, 1.47685, 0.291071, 0.989036, -0.00955405, 0.025316);
-                fJERSmearVsEtaFunc_pt_50_80->SetParameters(0.293634, -1.43467, 0.277413, 0.345306, 1.44334, 0.310660, 0.994119, -0.0106212, 0.00165775);
-                fJERSmearVsEtaFunc_pt_80_100->SetParameters(0.293292, -1.41581, 0.269992, 0.322632, 1.41280, 0.311503, 0.998526, -0.00943762, -0.0117420);
-                fJERSmearVsEtaFunc_pt_100_120->SetParameters(0.292156, -1.40265, 0.219616, 0.321592, 1.38074, 0.272997, 1.00353, -0.0102294, -0.0148459);
-                fJERSmearVsEtaFunc_pt_120_150->SetParameters(0.277961, -1.38076, 0.218392, 0.303384, 1.40581, 0.273054, 1.00547, -0.0142556, -0.0246123);
-                fJERSmearVsEtaFunc_pt_150_180->SetParameters(0.305976, -1.37269, 0.169487, 0.290438, 1.36259, 0.283952, 1.00294, -0.0202212, -0.0234219);
-                fJERSmearVsEtaFunc_pt_180_220->SetParameters(0.249333, -1.34427, 0.202333, 0.291205, 1.34517, 0.237504, 1.00372, -0.0115382, -0.0216865);
-                fJERSmearVsEtaFunc_pt_220_280->SetParameters(0.261671, -1.34257, 0.191754, 0.280618, 1.33863, 0.274849, 1.00387, -0.0154493, -0.0247799);
-                fJERSmearVsEtaFunc_pt_280_350->SetParameters(0.276569, -1.33522, 0.168794, 0.313315, 1.34124, 0.271635, 1.00615, -0.0219329, -0.0321017);
-                fJERSmearVsEtaFunc_pt_350_450->SetParameters(0.288649, -1.33524, 0.165996, 0.360752, 1.33645, 0.289183, 1.00648, -0.0420297, -0.0420253);
-                fJERSmearVsEtaFunc_pt_450_540->SetParameters(0.330524, -1.33153, 0.159125, 0.403670, 1.33649, 0.288587, 1.00779, -0.0517481, -0.0513578);
-                fJERSmearVsEtaFunc_pt_540_8160->SetParameters(0.380368, -1.33655, 0.142485, 0.537708, 1.42214, 0.413657, 0.997332, -0.0970631, -0.0743566);
-            }
-            else {
-                fJerSmearingHelper->setJERSmearingFuncVsPtParams(0.04305, 0.82470); // -0.8 < eta < 0.8, 30 < pt (GeV) < 800
-                fJERSmearVsEtaFunc_pt_30_50->SetParameters(0.310346, -1.49539, 0.343705, 0.332612, 1.41243, 0.300797, 0.986439, 0.00256937, 0.0210452);
-                fJERSmearVsEtaFunc_pt_50_80->SetParameters(0.313000, -1.46533, 0.280744, 0.336817, 1.43451, 0.299505, 0.997038, -0.00414605, 0.00216964);
-                fJERSmearVsEtaFunc_pt_80_100->SetParameters(0.282013, -1.42527, 0.262737, 0.329079, 1.40888, 0.276463, 1.00096, 0.00160294, -0.0166477);
-                fJERSmearVsEtaFunc_pt_100_120->SetParameters(0.290421, -1.39473, 0.262791, 0.306412, 1.39970, 0.255765, 0.997020, -0.000126060, -0.0166709);
-                fJERSmearVsEtaFunc_pt_120_150->SetParameters(0.269288, -1.37681, 0.219038, 0.281362, 1.37189, 0.273782, 1.00072, -0.00553830, -0.0192238);
-                fJERSmearVsEtaFunc_pt_150_180->SetParameters(0.276496, -1.33329, 0.280118, 0.289559, 1.36278, 0.249674, 0.994538, 0.00157502, -0.0228272);
-                fJERSmearVsEtaFunc_pt_180_220->SetParameters(0.277700, -1.35258, 0.199943, 0.266430, 1.36892, 0.244938, 1.00112, 0.00169535, -0.0244297);
-                fJERSmearVsEtaFunc_pt_220_280->SetParameters(0.290909, -1.33599, 0.207813, 0.303474, 1.32557, 0.240638, 1.00184, 0.00191870, -0.0218494);
-                fJERSmearVsEtaFunc_pt_280_350->SetParameters(0.284738, -1.31639, 0.209728, 0.282979, 1.32785, 0.216577, 1.00362, 0.00343919, -0.0278720);
-                fJERSmearVsEtaFunc_pt_350_450->SetParameters(0.295510, -1.31097, 0.264653, 0.295145, 1.33895, 0.237917, 1.00112, 0.00920355, -0.0342905);
-                fJERSmearVsEtaFunc_pt_450_540->SetParameters(0.302981, -1.30795, 0.223667, 0.332526, 1.32390, 0.228734, 1.00695, 0.00227566, -0.0339503);
-                fJERSmearVsEtaFunc_pt_540_8160->SetParameters(0.301793, -1.30626, 0.242770, 0.364985, 1.31322, 0.239480, 1.00411, -0.0106817, -0.0309593);
-            }
-        }
-        else { // Embdedding
-            if (isPbGoing) {
-                fJerSmearingHelper->setJERSmearingFuncVsPtParams(0.04360, 0.81815); // -0.8 < eta < 0.8, 30 < pt (GeV) < 800
-                fJERSmearVsEtaFunc_pt_30_50->SetParameters(0.251023, -1.44091, 0.247814, 0.259187, 1.43814, 0.284808, 0.980647, -0.00616568, 0.0127762);
-                fJERSmearVsEtaFunc_pt_50_80->SetParameters(2.80975e-01, -1.43118e+00, 2.62786e-01, 3.11693e-01, 1.43402e+00, 2.98206e-01, 9.97888e-01, -9.32355e-03, -4.82988e-03);
-                fJERSmearVsEtaFunc_pt_80_100->SetParameters(2.94796e-01, -1.41661e+00, 2.34356e-01, 3.06224e-01, 1.43206e+00, 2.88265e-01, 1.00413e+00, -8.87238e-03, -1.53309e-02);
-                fJERSmearVsEtaFunc_pt_100_120->SetParameters(0.268538, -1.38565, 0.228907, 0.322785, 1.38592, 0.26244, 1.00201, -0.0128027, -0.021899);
-                fJERSmearVsEtaFunc_pt_120_150->SetParameters(0.270962, -1.35472, 0.222158, 0.295618, 1.40682, 0.296922, 1.00146, -0.0130908, -0.023406);
-                fJERSmearVsEtaFunc_pt_150_180->SetParameters(0.291945, -1.37874, 0.170634, 0.274105, 1.39584, 0.282491, 1.00488, -0.0178596, -0.0266459);
-                fJERSmearVsEtaFunc_pt_180_220->SetParameters(0.248293, -1.33017, 0.206415, 0.279631, 1.35826, 0.274813, 1.00113, -0.0154812, -0.0243555);
-                fJERSmearVsEtaFunc_pt_220_280->SetParameters(0.268718, -1.33038, 0.19311, 0.298086, 1.33168, 0.282377, 0.998327, -0.0210509, -0.0276671);
-                fJERSmearVsEtaFunc_pt_280_350->SetParameters(0.274991, -1.33119, 0.176131, 0.327383, 1.32507, 0.231403, 1.00344, -0.0174497, -0.0290836);
-                fJERSmearVsEtaFunc_pt_350_450->SetParameters(0.293324, -1.34356, 0.166471, 0.328376, 1.34978, 0.288753, 1.00615, -0.0339521, -0.0397907);
-                fJERSmearVsEtaFunc_pt_450_540->SetParameters(0.324936, -1.32021, 0.164281, 0.369252, 1.34049, 0.286628, 1.00614, -0.0389711, -0.0465924);
-                fJERSmearVsEtaFunc_pt_540_8160->SetParameters(0.37107, -1.34014, 0.148853, 0.495634, 1.37641,  0.350713, 1.00368, -0.0782385, -0.0654875);
-            }
-            else {
-                fJerSmearingHelper->setJERSmearingFuncVsPtParams(0.04181, 0.8614); // -0.8 < eta < 0.8, 30 < pt (GeV) < 800
-                fJERSmearVsEtaFunc_pt_30_50->SetParameters(0.236966, -1.51017, 0.335154, 0.305743, 1.44193, 0.292118, 0.986551, 6.73397e-05, 0.0118094);
-                fJERSmearVsEtaFunc_pt_50_80->SetParameters(0.296463, -1.46524, 0.303889, 0.332084, 1.45171, 0.295073, 0.99803, -0.00414073, -0.00244323);
-                fJERSmearVsEtaFunc_pt_80_100->SetParameters(0.281362, -1.436, 0.269096, 0.277846, 1.40117, 0.297503, 0.999944, 0.000818982, -0.0206659);
-                fJERSmearVsEtaFunc_pt_100_120->SetParameters(0.285419, -1.40383, 0.20919, 0.293156, 1.38149, 0.261957, 1.00248, -0.00378822, -0.0210735);
-                fJERSmearVsEtaFunc_pt_120_150->SetParameters(0.286209, -1.35991, 0.261485, 0.277341, 1.34677, 0.276339, 0.999703, 0.00635947, -0.0228129);
-                fJERSmearVsEtaFunc_pt_150_180->SetParameters(0.264685, -1.38645, 0.207738, 0.265336, 1.37243, 0.246389, 1.00305, -0.00340848, -0.0242265);
-                fJERSmearVsEtaFunc_pt_180_220->SetParameters(0.28098, -1.32577, 0.240958, 0.292022, 1.34173, 0.246079, 0.995414, 0.00611453, -0.0235741);
-                fJERSmearVsEtaFunc_pt_220_280->SetParameters(0.269833, -1.37708, 0.364279, 0.257267, 1.33253, 0.216335, 0.993059, 0.0303286, -0.0349511);
-                fJERSmearVsEtaFunc_pt_280_350->SetParameters(0.297607, -1.31883, 0.207127, 0.294736, 1.34136, 0.212788, 1.00491, 0.00283823, -0.0309229);
-                fJERSmearVsEtaFunc_pt_350_450->SetParameters(0.291975, -1.32442, 0.247271, 0.317328, 1.32188, 0.221408, 1.00603, 0.0079703, -0.0378725);
-                fJERSmearVsEtaFunc_pt_450_540->SetParameters(3.06494e-01, -1.27420, 2.57302e-01, 3.37387e-01, 1.31932e+00, 2.29305e-01, 1.00217e+00, 6.98099e-03, -3.63918e-02);
-                fJERSmearVsEtaFunc_pt_540_8160->SetParameters(2.65766e-01, -1.30667e+00, 2.73191e-01, 3.68171e-01, 1.31464e+00, 2.50415e-01, 1.00047e+00, -1.67119e-02, -2.60016e-02);
-            }
-        }
-
-        fJerSmearingHelper->addJERSmearingFuncVsEta(30., 50., std::move(fJERSmearVsEtaFunc_pt_30_50));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(50., 80., std::move(fJERSmearVsEtaFunc_pt_50_80));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(80., 100., std::move(fJERSmearVsEtaFunc_pt_80_100));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(100., 120., std::move(fJERSmearVsEtaFunc_pt_100_120));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(120., 150., std::move(fJERSmearVsEtaFunc_pt_120_150));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(150., 180., std::move(fJERSmearVsEtaFunc_pt_150_180));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(180., 220., std::move(fJERSmearVsEtaFunc_pt_180_220));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(220., 280., std::move(fJERSmearVsEtaFunc_pt_220_280));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(280., 350., std::move(fJERSmearVsEtaFunc_pt_280_350));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(350., 450., std::move(fJERSmearVsEtaFunc_pt_350_450));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(450., 540., std::move(fJERSmearVsEtaFunc_pt_450_540));
-        fJerSmearingHelper->addJERSmearingFuncVsEta(540., 8160., std::move(fJERSmearVsEtaFunc_pt_540_8160));
+        const std::string sample = isPp ? std::string("pythia_cp5_pp")
+                                        : std::string(isPythia ? "pythia_" : "embedding_") + (isPbGoing ? "Pbgoing" : "pgoing");
+        jesJerParametrisationPath = "aux_files/pPb_8160/smeared_gen/jesJerEta_" + sample + ".root";
+        fJerSmearingHelper->setParametrisation(std::make_unique<JESJERParametrisation>(jesJerParametrisationPath));
+        gJesJerParametrisationProvenance = jesJerParametrisationPath + "; " +
+            fJerSmearingHelper->parametrisation()->version() + "; input md5 " +
+            fJerSmearingHelper->parametrisation()->inputMd5();
+        std::cout << "JES/JER parametrisation: " << gJesJerParametrisationProvenance << std::endl;
     }
 
     // auto fJERSmearVsEtaFunc = std::make_unique<TF1>("fJERSmearVsEtaFunc", "gaus(0) + gaus(3) + pol2(6)", -2.6, 2.6);
@@ -4416,7 +4538,7 @@ void processEvents(const bool isPp, const bool &isPbGoing, const bool &isMc, con
         // Gen level processing
         //
         if (isMc) {
-            processGenJets(isPp, isPbGoing, isMc, weight, genJets, hs, ptHat);
+            processGenJets(isPp, isPbGoing, isMc, weight, genJets, hs, ptHat, fJerSmearingHelper.get());
             processGenDijets(isPp, isPbGoing, isMc, weight, genJets, hs, fJerSmearingHelper.get());
             processRefDijets(isPp, isPbGoing, isMc, weight, recoJets, hs);
         }

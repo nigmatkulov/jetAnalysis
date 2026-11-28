@@ -153,6 +153,10 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         "--eta-dependent-jer", action=argparse.BooleanOptionalAction, default=None,
         help="Use eta-dependent resolution also for standard JER branches; default preset keeps base standard and eta-dependent Extra families in one run.",
     )
+    parser.add_argument(
+        "--mc-type", type=int, choices=(1, 2), default=None,
+        help="1=embedding, 2=pythia; selects inputs, outputs and the producer MC type (default: script preset).",
+    )
     parser.add_argument("--output-dir", type=Path, help="Base directory for generated ROOT files.")
     parser.add_argument("--executable", type=Path, help="Use an alternative processForestSimple build.")
     parser.add_argument("--dry-run", action="store_true",
@@ -216,6 +220,7 @@ def main(config: RunnerConfig, pt_hat_samples: list[int], argv: Iterable[str] | 
             if args.eta_dependent_jer is None
             else int(args.eta_dependent_jer)
         ),
+        mc_type=config.mc_type if args.mc_type is None else args.mc_type,
     )
     if args.dry_run:
         missing = 0

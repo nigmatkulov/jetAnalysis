@@ -431,6 +431,25 @@ py-env/bin/python pPb8160_analyzeMc_Pbgoing.py --workers 4
 py-env/bin/python pPb8160_analyzeMc_pgoing.py --workers 4
 ```
 
+`--mc-type 2` runs the same preset on the PYTHIA (unembedded) forests and
+writes beneath `pythia/<direction>/`; the default keeps the preset's embedding
+type. For example:
+
+```bash
+py-env/bin/python pPb8160_analyzeMc_Pbgoing.py --mc-type 2 --workers 8 --dry-run
+```
+
+MC runs load the per-sample JES/JER parametrisation
+`aux_files/pPb_8160/smeared_gen/jesJerEta_<sample>.root` (`<sample>` is
+`{embedding,pythia}_{Pbgoing,pgoing}` or `pythia_cp5_pp`), derived in
+`hist_analysis/notebooks/02_mc_jet_JES_JER.ipynb`; a missing file stops the run.
+It sets the MC resolution used by the hybrid match window, the stochastic
+width, and all gen smearing, and it fills
+`hGenInclusiveJetSmearedJesPtEta{LabUnflipped,Lab,CM}` and
+`hGenInclusiveJetJESSmearedJesPtEta`. After reprocessing, regenerate the reusable
+caches (`00_produce_reusable_histograms.ipynb`): resolvers prefer an existing cache
+and do not check whether it is older than the original file.
+
 Both runners pass the JER configuration explicitly. The default is CMS
 Hybrid with `USE_ETA_DEPENDENT_JER=0`: a single run writes both base-resolution
 standard JER distributions and eta-dependent `Extra` distributions, including
@@ -644,6 +663,7 @@ inspecting and comparing analysis outputs:
 - `notebooks/03_pythia_standalone_check.ipynb`: compares standalone pp 8.16 TeV CP5 and CUEP8M1 generator outputs, preferring notebook 00 products with original-source fallback. It draws inclusive-jet and dijet eta shapes and F/B ratios built from unnormalized yields with independent errors.
 - `notebooks/03_mc_dijet_reco_to_gen_closures.ipynb`: compares configurable Reco and matched-Ref dijet eta distributions with nominal Gen for the intervals defined by `hist_analysis.config.histograms.DIJET_PTAVE_BINS`. It draws raw full-distribution overlays and ratios before normalization, normalized full shapes, and unnormalized forward/backward ratios. Forward/backward construction always uses independent error propagation.
 - `notebooks/03_mc_dijet_reco_smeared_to_gen_closures.ipynb`: compares eta-dependent JER-smeared Reco with nominal Gen using normalized full distributions and unnormalized forward/backward ratios, with separately configurable full-distribution and F/B-to-F/B ratio errors.
+- `notebooks/03_mc_jet_smearing_effect.ipynb`: compares inclusive reco, gen, and gen smeared with the per-sample MC JES and JER (pT spectra in eta intervals, eta distributions, forward/backward ratios; overlays and ratios to reco).
 - `notebooks/03_mc_dijet_smearing_effect.ipynb`: always compares nominal Gen, eta-dependent smeared Gen, and Reco dijet pseudorapidity distributions; other curves can be enabled from a catalog. It writes raw full-distribution overlays and ratios after correcting accumulated smear trials, normalized full-shape comparisons, and forward/backward comparisons for each configured pTave interval. Constructing F/B always uses independent errors; subsequent comparison-ratio options are configurable.
 - `notebooks/04_systematics_beam_orientation.ipynb`: compares p-going, Pb-going, and combined beam-orientation eta projections for single jets and dijets, with direction-comparison ratio panels and same-direction frame overlays.
 - `notebooks/04_systematics_JER.ipynb`: estimates the reconstructed-dijet JER shape systematic in embedding or Pythia MC from unit-integral JER Up, Down, and default CM eta projections and unnormalized forward/backward ratios. It draws dedicated Up/Def and Down/Def comparisons with configurable polynomial fits, calculates bin-by-bin relative uncertainties from the fitted values, and optionally applies outward running-maximum smoothing to the full CM and F/B uncertainties; F/B construction always uses independent errors.
