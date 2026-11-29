@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import hashlib
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +68,9 @@ class Thresholds:
     first_low_edge: float = 50.0
     first_max_category1_inflow: float = 1.0
     high_edge: float = 1000.0
+    # Data trigger-stream boundaries (MB < 80, Jet60 80-100, Jet80 100-120, Jet100 >= 120 GeV;
+    # dijet_unfolding_workflow.stitched_data): intervals never cross them (user decision 2026-11-29).
+    forced_edges: tuple = (80.0, 100.0, 120.0)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -492,28 +495,16 @@ class MergeResult:
     trace: list = field(default_factory=list)
 
 
-def merge_intervals(tables: dict, th: Thresholds = Thresholds()) -> MergeResult:
-    """Greedy left-to-right merge on native bins; every table in ``tables`` must pass (shared edges).
-
-    ``tables``: {label: NativeTables}, e.g. the Pb-going and p-going nominal embedding responses.
-    The first interval starts at ``th.first_low_edge`` and also requires the category-1 inflow cap.
-    If the remainder up to ``th.high_edge`` cannot pass, it is merged into the previous interval and the
-    merged interval is re-evaluated (``tail_passes``).
-    """
-    pt = next(iter(tables.values())).pt_edges
-    for t in tables.values():
-        np.testing.assert_array_equal(t.pt_edges, pt)
-    native = pt[(pt >= th.first_low_edge - 1e-9) & (pt <= th.high_edge + 1e-9)]
-    edges, trace = [float(native[0])], []
-    lo_i = 0
-    tail_merged = False
+def _greedy_segment(tables, native, th, first_segment, trace):
+    """Greedy merge of the native edges of one segment; returns (edges, tail_merged)."""
+    edges = [float(native[0])]
+    lo_i, tail_merged = 0, False
     while lo_i < len(native) - 1:
         closed = False
         for hi_i in range(lo_i + 1, len(native)):
             interval = (float(native[lo_i]), float(native[hi_i]))
-            first = len(edges) == 1
-            ms = {k: interval_metrics(t, interval) for k, t in tables.items()}
-            ok = all(passes(m, th, first) for m in ms.values())
+            first = first_segment and len(edges) == 1
+            ok = all(passes(interval_metrics(t, interval), th, first) for t in tables.values())
             trace.append((interval, ok))
             if ok:
                 edges.append(interval[1])
@@ -527,10 +518,36 @@ def merge_intervals(tables: dict, th: Thresholds = Thresholds()) -> MergeResult:
             else:
                 edges.append(float(native[-1]))
             break
+    return edges, tail_merged
+
+
+def merge_intervals(tables: dict, th: Thresholds = Thresholds()) -> MergeResult:
+    """Greedy left-to-right merge on native bins; every table in ``tables`` must pass (shared edges).
+
+    ``tables``: {label: NativeTables}, e.g. the Pb-going and p-going nominal embedding responses.
+    The range [first_low_edge, high_edge] is cut at ``th.forced_edges`` (trigger boundaries) into
+    segments; the greedy rule runs inside each segment, so no interval crosses a forced edge. The first
+    interval of the first segment also requires the category-1 inflow cap. A remainder of a segment that
+    cannot pass is merged into the previous interval of the same segment; ``tail_passes`` reports whether
+    every final interval passes.
+    """
+    pt = next(iter(tables.values())).pt_edges
+    for t in tables.values():
+        np.testing.assert_array_equal(t.pt_edges, pt)
+    cuts = [th.first_low_edge] + [e for e in sorted(th.forced_edges)
+                                  if th.first_low_edge < e < th.high_edge] + [th.high_edge]
+    edges, trace, tail_merged = [float(cuts[0])], [], False
+    for k, (lo, hi) in enumerate(zip(cuts[:-1], cuts[1:])):
+        native = pt[(pt >= lo - 1e-9) & (pt <= hi + 1e-9)]
+        if abs(native[0] - lo) > 1e-9 or abs(native[-1] - hi) > 1e-9:
+            raise ValueError(f"Forced edge segment {(lo, hi)} is not aligned with the native pT edges")
+        seg, merged = _greedy_segment(tables, native, th, k == 0, trace)
+        edges += seg[1:]
+        tail_merged |= merged
     intervals = list(zip(edges[:-1], edges[1:]))
     metrics = {k: [interval_metrics(t, iv) for iv in intervals] for k, t in tables.items()}
-    tail_ok = all(passes(m[-1], th, len(intervals) == 1) for m in metrics.values())
-    return MergeResult(edges, metrics, tail_merged, tail_ok, trace)
+    all_ok = all(passes(m, th, i == 0) for ms in metrics.values() for i, m in enumerate(ms))
+    return MergeResult(edges, metrics, tail_merged, all_ok, trace)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -769,8 +786,7 @@ def edge_robustness(tables_by_partition: dict, th: Thresholds = Thresholds()) ->
     out = {}
     for part, tables in tables_by_partition.items():
         scale = {"full": 1.0, "controlled": 1 / np.sqrt(SPLIT_FRACTION), "studied": 1 / np.sqrt(1 - SPLIT_FRACTION)}[part]
-        relaxed = Thresholds(th.purity, th.stability, th.max_relative_stat * scale, th.first_low_edge,
-                             th.first_max_category1_inflow, th.high_edge)
+        relaxed = replace(th, max_relative_stat=th.max_relative_stat * scale)
         out[part] = merge_intervals(tables, relaxed).edges
     return out
 

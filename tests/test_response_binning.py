@@ -180,12 +180,26 @@ class MetricsTest(ToyFixture):
 
     def test_merge_matches_brute_force(self):
         tab = RB.native_tables(self.fam[("nominal", "full")])
-        th = RB.Thresholds(purity=0.5, stability=0.5, max_relative_stat=0.05, high_edge=200.0)
+        th = RB.Thresholds(purity=0.5, stability=0.5, max_relative_stat=0.05, high_edge=200.0, forced_edges=())
         res = RB.merge_intervals({"toy": tab}, th)
-        # brute force with the event loop
-        edges, lo = [50.0], 50.0
-        while lo < 200.0:
-            for hi in np.arange(lo + 10, 200.0 + 1e-9, 10.0):
+        self.assertEqual(res.edges, self._brute_force(50.0, 200.0))
+        self.assertGreater(len(res.edges), 3)
+
+    def test_forced_edges_are_respected(self):
+        tab = RB.native_tables(self.fam[("nominal", "full")])
+        th = RB.Thresholds(purity=0.5, stability=0.5, max_relative_stat=0.05, high_edge=200.0,
+                           forced_edges=(80.0, 120.0))
+        res = RB.merge_intervals({"toy": tab}, th)
+        for f in (80.0, 120.0):
+            self.assertIn(f, res.edges)
+        expected = self._brute_force(50.0, 80.0) + self._brute_force(80.0, 120.0)[1:] + self._brute_force(120.0, 200.0)[1:]
+        self.assertEqual(res.edges, expected)
+
+    def _brute_force(self, start, stop):
+        """Greedy rule with the event loop inside [start, stop]."""
+        edges, lo = [start], start
+        while lo < stop:
+            for hi in np.arange(lo + 10, stop + 1e-9, 10.0):
                 p, s, _, _ = _event_metrics(self.ev, (lo, hi))
                 gin = (self.ev["gpt"] >= lo) & (self.ev["gpt"] < hi) & (self.ev["gcat"] == 2) & (np.abs(self.ev["geta"]) <= 1.9)
                 rin = self.ev["rpass"] & (self.ev["rpt"] >= lo) & (self.ev["rpt"] < hi) & (np.abs(self.ev["reta"]) <= 1.9)
@@ -196,12 +210,11 @@ class MetricsTest(ToyFixture):
                     break
             else:
                 if len(edges) > 1:
-                    edges[-1] = 200.0
+                    edges[-1] = stop
                 else:
-                    edges.append(200.0)
+                    edges.append(stop)
                 break
-        self.assertEqual(res.edges, edges)
-        self.assertGreater(len(res.edges), 3)
+        return edges
 
     def test_cell_maps_round_trip(self):
         fam = self.fam[("nominal", "full")]

@@ -944,16 +944,33 @@ analysis binning. It reads the `hUnfoldingExtended*` families of the direction-s
   projections of the 5D response, full = controlled + studied, smeared-gen Truth = nominal Truth, the
   direct-fill histograms and the pair-diagnostic classes. Smeared-gen Sumw2 relations are inequalities,
   because Truth, MatchedTruth and Miss are separate fills;
-- applies the merging rule on native 10 GeV bins from 50 GeV (purity = R_II/M_I with the full measured yield,
-  stability = R_II/sum_i R_iI, both >= 0.5, relative stat. error of R_II <= 1%, both directions);
+- evaluates the analysis intervals `ANALYSIS_INTERVALS` (default `config.histograms.DIJET_PTAVE_BINS`) and, as a
+  diagnostic, the purity rule on native 10 GeV bins from 50 GeV (purity = R_II/M_I with the full measured yield,
+  stability = R_II/sum_i R_iI, both >= 0.5, relative stat. error of R_II <= 1%, both directions, no interval
+  crossing the trigger boundaries `Thresholds.forced_edges` = 80, 100, 120 GeV);
 - builds the extended layout (reco 45-50 GeV row block, one free eta-integrated fiducial gen 40-50 GeV column,
   MC-fixed out-of-selection and below-40 GeV columns), the shared mask (MC n_eff < 25) and the kernel condition
   number;
 - estimates the smeared-gen errors in merged reco cells by split-half on the 60/40 event split
   (kappa^2 = sum f(1-f)(A/f - B/(1-f))^2 / sum Sumw2, with the nominal response and gen-only merges as controls).
-Configuration: `DIRECTIONS`, `THRESHOLDS`, `MIN_CELL_NEFF`, `REPRESENTATIVE_INTERVALS`, `INPUT_OVERRIDES`,
+Configuration: `DIRECTIONS`, `ANALYSIS_INTERVALS`, `THRESHOLDS`, `MIN_CELL_NEFF`, `REPRESENTATIVE_INTERVALS`, `INPUT_OVERRIDES`,
 `SAVE_PNG` (default `True`). Outputs: `output/response_binning/<date>/` with PDF+PNG figures,
-`step04_response_binning.json` (edges, mask, metrics, provenance) and a ROOT archive.
+`step04_response_binning.json` (analysis and rule edges, mask, metrics, provenance) and a ROOT archive.
+
+Use `notebooks/05_unfold2D_mc_closure.ipynb` (Step 05) for the MC closure of the 2D unfolding on the Step 04
+layout (`python/mc_closure.py`, plots in `python/mc_closure_plots.py`):
+- model: free columns = kept reported cells + one eta-integrated gen 40-50 GeV column, MC-fixed background, the
+  Step 04 mask symmetrised in eta; D'Agostini without smoothing (`mc_closure.unfold`, same recursion as
+  `dijet_eta_unfolding.iterate`, with the exact Jacobian);
+- training = controlled half, test = studied half, exposure (1-f)/f with f = 0.6 and its binomial uncertainty;
+- uncertainties: measurement (Jacobian), response statistics (replicas of the nominal training family, scaled
+  Poisson per cell), exposure; the same-event comparison subtracts the reco-truth correlation;
+- toys: MC folding shape with per-row weights from one data integral per trigger stream;
+- tests T1-T8 (technical and split closure, smeared-gen response, noise-free stress tests, reco 45-50 GeV refold,
+  paired replica-toy pulls and coverage, regularisation scan, bottom line), prior variations and limiting cases.
+Configuration: `DIRECTIONS`, `ANALYSIS_INTERVALS`, `CONFIG` (`k_max`, `n_replicas`, `n_toys`, seeds), the acceptance
+thresholds, `INPUT_OVERRIDES`, `SAVE_PNG`. Outputs: `output/mc_closure/<date>/` (PDF+PNG, `step05_mc_closure.json`,
+ROOT archive with unflattened 2D histograms and the covariance).
 
 Use `notebooks/05_unfold2D_basics.ipynb` to construct a flattened dijet
 `pTave`-eta response and run a Bayesian RooUnfold closure test for the configured
