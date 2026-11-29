@@ -936,6 +936,25 @@ miss/fake diagnostics, RooUnfold construction, Bayesian execution, ROOT output,
 and unfolding plots live in `python/unfolding.py` and
 `python/unfolding_plots.py`.
 
+Use `notebooks/05_unfold2D_response_binning.ipynb` (Step 04) to validate the extended response and freeze the
+analysis binning. It reads the `hUnfoldingExtended*` families of the direction-specific embedding merges
+(`""`, `ControlledSample`, `StudiedSample`, `SmearedGen*`, `JerDefExtra`, eta-cut index 4) through
+`python/response_binning.py` and:
+- checks the bookkeeping identities: Truth = MatchedTruth + Miss, Measured = MatchedMeasured + Fake, the
+  projections of the 5D response, full = controlled + studied, smeared-gen Truth = nominal Truth, the
+  direct-fill histograms and the pair-diagnostic classes. Smeared-gen Sumw2 relations are inequalities,
+  because Truth, MatchedTruth and Miss are separate fills;
+- applies the merging rule on native 10 GeV bins from 50 GeV (purity = R_II/M_I with the full measured yield,
+  stability = R_II/sum_i R_iI, both >= 0.5, relative stat. error of R_II <= 1%, both directions);
+- builds the extended layout (reco 45-50 GeV row block, one free eta-integrated fiducial gen 40-50 GeV column,
+  MC-fixed out-of-selection and below-40 GeV columns), the shared mask (MC n_eff < 25) and the kernel condition
+  number;
+- estimates the smeared-gen errors in merged reco cells by split-half on the 60/40 event split
+  (kappa^2 = sum f(1-f)(A/f - B/(1-f))^2 / sum Sumw2, with the nominal response and gen-only merges as controls).
+Configuration: `DIRECTIONS`, `THRESHOLDS`, `MIN_CELL_NEFF`, `REPRESENTATIVE_INTERVALS`, `INPUT_OVERRIDES`,
+`SAVE_PNG` (default `True`). Outputs: `output/response_binning/<date>/` with PDF+PNG figures,
+`step04_response_binning.json` (edges, mask, metrics, provenance) and a ROOT archive.
+
 Use `notebooks/05_unfold2D_basics.ipynb` to construct a flattened dijet
 `pTave`-eta response and run a Bayesian RooUnfold closure test for the configured
 MC sample using the eta-dependent JER-default measured distribution and its
