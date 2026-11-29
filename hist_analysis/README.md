@@ -374,6 +374,28 @@ the MC JES and JER that `processForestSimple.C` uses for smearing, for every sam
   `JES_JER_ETA_INPUT_BASE` (default `BASE_DIR`), because the reusable caches are not
   refreshed automatically after reprocessing.
 
+Use `notebooks/02_mc_jet_eta_resolution.ipynb` for the jet eta and phi resolution and
+its effect on inclusive eta distributions.
+- **Input:** `hRecoInclusiveJetDeltaEtaRefPtEta` and `hRecoInclusiveJetDeltaPhiRefPtEta`.
+  These are reco jets passing the jet selection with a ref match, binned in reco-minus-ref
+  residual, ref pT and stored (lab, unflipped) ref eta. They are written by the producer
+  from commit 5331cb9.
+- **Resolution:** the Gaussian core (+-2 RMS, the JER estimator), the RMS, the mean (bias)
+  and the tail fraction, versus detector eta and ref pT. A sample comparison and a
+  Pb-going/p-going mirror check are included.
+- **Effect:** ref and reco eta of the *same* jets in `FRAME`, at fixed ref pT. It is pure
+  eta migration, with no pT migration, misses or fakes.
+  - The comparison uses a deterministic within-bin quadrature (`NSUB`).
+  - Its output bins default to the mapped TH3 edges, in which the ref distribution is exact.
+  - It shows the reco/ref ratio, purity, stability, the forward/backward ratio and the
+    migration across `ACCEPTANCES`.
+  - It is limited to `|eta_det| <= DET_ABS_ETA_MAX` (2.5), because jet ID cuts on reco eta.
+- **Configuration:** `PT_RANGES` edges must be TH3 ref-pT edges; a misaligned interval
+  raises an error.
+- **Outputs:** written to `output/jet_eta_resolution/<date>/<generator>_<direction>_<frame>/`.
+- **Code and tests:** `python/eta_resolution.py`, `python/eta_resolution_plots.py`,
+  `tests/test_eta_resolution.py`.
+
 Use `notebooks/03_mc_jet_smearing_effect.ipynb` to compare, at inclusive-jet level,
 reco, gen, and gen smeared with that MC JES and JER (`hGenInclusiveJetSmearedJesPtEta{CM,Lab}`):
 - pT spectra in `ETA_RANGES_FOR_PT`;
