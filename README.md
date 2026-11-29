@@ -268,6 +268,13 @@ Argument order:
 11. optional `useEtaDependentJER` (`0` by default): `0` keeps base-resolution standard and eta-dependent `Extra` families in one run; `1` uses eta-dependent resolution for both
 12. optional `residualMode` (`2` by default): data only, `2` new residual,
     `1` old residual, `0` no residual; ignored for MC.
+13. optional `smearedGenModel` (`none` by default): `auto` loads
+    `aux_files/pPb_8160/smeared_gen/smearedGenModel_<sample>.root` (relative to the
+    working directory), any other value is a model path. MC with jet ID method `2`
+    and `jerSmearingMode 0` only (another jet ID prints a notice and runs without the
+    model; another JER mode stops). See "Smeared-gen response" below. The local
+    runners and `processing/submit_process_forest_condor.py` expose it as
+    `--smeared-gen-model`.
 
 Data retains the beam-dependent L2 correction in all three modes. Mode `1`
 then applies `Summer16_23Sep2016HV4_DATA_L2L3Residual_AK4PF.txt`; mode `2`
@@ -885,3 +892,31 @@ Validate the additional family with:
 root -l -b -q -e 'gROOT->ProcessLine(".L JetCorrector.cc"); gROOT->ProcessLine(".L JetUncertainty.cc"); gROOT->ProcessLine(".L processForestSimple.C"); gROOT->ProcessLine(".L tests/test_unfolding_extended.C"); test_unfolding_extended();'
 ```
 Existing notebooks require a new category-aware consumer to use these objects.
+
+### Smeared-gen response (pass 1)
+
+With `smearedGenModel` set, MC production also fills
+`hUnfoldingExtended{Response,Truth,MatchedTruth,Miss,Measured,MatchedMeasured,Fake}SmearedGen{,ControlledSample,StudiedSample}_<cut>`,
+a high-statistics extended response built from gen jets alone:
+- **Truth:** the same pair, weight and controlled/studied split as the nominal extended truth,
+  so the truth histograms are identical.
+- **Pseudo-reco:** 20 replicas per event. In each, every gen jet is kept with the model
+  efficiency, its response is drawn from the model core and tails (detector eta), and the
+  nominal hybrid JER smearing is applied (Def scale factor at gen eta, matched/unmatched branch).
+- **Selection:** the leading pseudo-jet pair then passes the same dijet selection.
+- **Fill:** passing replicas fill each measured bin once with weight `w*k/20`.
+
+Also written:
+- `hGenInclusiveJetJESSmearedGenModelPtEta`: per-jet pT'/pT_gen, compare with
+  `hRecoInclusiveJetJESDefPtEta`;
+- the `unfoldingExtendedSmearedGenContract` TNamed: model, checksums, random streams,
+  limitations.
+
+Pass 1 keeps gen eta and phi: it is not valid for the eta dimension until eta smearing is
+added (the always-written `hRecoInclusiveJetDeltaEtaRefPtEta` and
+`hRecoInclusiveJetDeltaPhiRefPtEta` hold the matched-jet residuals for that).
+
+Limitations:
+- no fake or underlying-event jets;
+- the model is fitted on the same MC;
+- the `w*k/20` errors are exact only in the native bins, because replicas are correlated.

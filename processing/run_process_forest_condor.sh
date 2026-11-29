@@ -2,8 +2,8 @@
 
 set -euo pipefail
 
-if [[ $# -ne 13 && $# -ne 14 ]]; then
-    echo "Usage: $0 REPOSITORY EXECUTABLE INPUT_LIST OUTPUT_FILE MC_TYPE IS_PB_GOING PT_HAT TRIGGER_ID RECO_JET_SELECTION VERTEX_FILTER_SELECTION COLLISION_SYSTEM JER_SMEARING_MODE USE_ETA_DEPENDENT_JER [RESIDUAL_MODE]" >&2
+if [[ $# -lt 13 || $# -gt 15 ]]; then
+    echo "Usage: $0 REPOSITORY EXECUTABLE INPUT_LIST OUTPUT_FILE MC_TYPE IS_PB_GOING PT_HAT TRIGGER_ID RECO_JET_SELECTION VERTEX_FILTER_SELECTION COLLISION_SYSTEM JER_SMEARING_MODE USE_ETA_DEPENDENT_JER [RESIDUAL_MODE [SMEARED_GEN_MODEL]]" >&2
     exit 2
 fi
 
@@ -23,6 +23,12 @@ jer_smearing_mode=${12}
 # Value 1 explicitly makes both families eta-dependent.
 use_eta_dependent_jer=${13}
 residual_mode=${14:-2}
+# Optional smeared-gen response model (none, auto, or a path relative to REPOSITORY).
+smeared_gen_model=${15:-}
+extra_arguments=()
+if [[ -n "$smeared_gen_model" && "$smeared_gen_model" != "none" ]]; then
+    extra_arguments=("$smeared_gen_model")
+fi
 
 # Resolve the transferred proxy while still in the Condor sandbox.
 if [[ -n "${X509_USER_PROXY:-}" && "$X509_USER_PROXY" != /* ]]; then
@@ -57,7 +63,7 @@ if "$executable" \
         "$collision_system" \
         "$jer_smearing_mode" \
         "$use_eta_dependent_jer" \
-        "$residual_mode" >"$job_output" 2>&1; then
+        "$residual_mode" ${extra_arguments[@]+"${extra_arguments[@]}"} >"$job_output" 2>&1; then
     :
 else
     status=$?

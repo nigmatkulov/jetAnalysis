@@ -28,6 +28,7 @@ class RunnerConfig:
     vertex_filter_selection: int = 0
     jer_smearing_mode: int = 0
     use_eta_dependent_jer: int = 0
+    smeared_gen_model: str = "none"
     input_base: Path = DEFAULT_INPUT_BASE
     output_dir: Path = DEFAULT_OUTPUT_DIR
     executable: Path = DEFAULT_EXECUTABLE
@@ -92,6 +93,8 @@ def build_command(config: RunnerConfig, pt_hat_sample: int) -> list[str]:
         "pPb",
         str(config.jer_smearing_mode),
         str(config.use_eta_dependent_jer),
+        # residualMode (ignored for MC) precedes the optional smeared-gen model argument.
+        *(() if config.smeared_gen_model == "none" else ("2", config.smeared_gen_model)),
     ]
 
 
@@ -157,6 +160,11 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         "--mc-type", type=int, choices=(1, 2), default=None,
         help="1=embedding, 2=pythia; selects inputs, outputs and the producer MC type (default: script preset).",
     )
+    parser.add_argument(
+        "--smeared-gen-model", default=None,
+        help="none (default), auto (aux_files/pPb_8160/smeared_gen/smearedGenModel_<sample>.root) or a path; "
+             "fills the smeared-gen response; requires JER mode 0.",
+    )
     parser.add_argument("--output-dir", type=Path, help="Base directory for generated ROOT files.")
     parser.add_argument("--executable", type=Path, help="Use an alternative processForestSimple build.")
     parser.add_argument("--dry-run", action="store_true",
@@ -221,7 +229,11 @@ def main(config: RunnerConfig, pt_hat_samples: list[int], argv: Iterable[str] | 
             else int(args.eta_dependent_jer)
         ),
         mc_type=config.mc_type if args.mc_type is None else args.mc_type,
+        smeared_gen_model=config.smeared_gen_model if args.smeared_gen_model is None else args.smeared_gen_model,
     )
+    if config.smeared_gen_model != "none" and config.jer_smearing_mode != 0:
+        print("--smeared-gen-model requires --jer-smearing-mode 0 (hybrid)")
+        return 2
     if args.dry_run:
         missing = 0
         for pt_hat_sample in pt_hat_samples:

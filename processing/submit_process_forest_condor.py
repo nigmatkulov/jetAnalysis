@@ -178,6 +178,12 @@ def parse_args() -> argparse.Namespace:
         help="Data only: 0=no residual, 1=old residual, 2=new residual (default); ignored for MC",
     )
     parser.add_argument(
+        "--smeared-gen-model", default="none",
+        help="MC only: smeared-gen response model passed to processForestSimple: none (default, "
+             "command unchanged), auto (aux_files/pPb_8160/smeared_gen/smearedGenModel_<sample>.root), "
+             "or a path relative to the repository; requires --jer-smearing-mode 0",
+    )
+    parser.add_argument(
         "--files-per-job", type=positive_int, default=10, help="Default: 10"
     )
     parser.add_argument(
@@ -363,6 +369,13 @@ def main() -> int:
     """Prepare every requested PD/pT-hat sample and submit them sequentially."""
 
     args = parse_args()
+    if args.smeared_gen_model != "none":
+        if args.mc_type == 0:
+            raise SystemExit("--smeared-gen-model applies to MC only")
+        if args.jer_smearing_mode != 0:
+            raise SystemExit("--smeared-gen-model requires --jer-smearing-mode 0 (hybrid)")
+        if any(character.isspace() for character in args.smeared_gen_model):
+            raise SystemExit("--smeared-gen-model must not contain whitespace")
     executable = args.executable.expanduser().resolve()
     output_dir = args.output_dir.expanduser().resolve()
     work_dir = args.work_dir.expanduser().resolve()
@@ -467,6 +480,7 @@ def main() -> int:
                         str(args.jer_smearing_mode),
                         str(int(args.eta_dependent_jer)),
                         str(args.residual_mode),
+                        *(() if args.smeared_gen_model == "none" else (condor_token(args.smeared_gen_model),)),
                     )
                 ),
                 "output = /dev/null",

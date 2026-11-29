@@ -22,12 +22,15 @@ VERTEX_FILTER_SELECTION = 0
 
 
 def build_command(executable: Path, input_file: Path, output_file: Path,
-                  jer_smearing_mode: int, use_eta_dependent_jer: bool) -> list[str]:
+                  jer_smearing_mode: int, use_eta_dependent_jer: bool,
+                  smeared_gen_model: str = "none") -> list[str]:
     return [
         str(executable), str(input_file), str(output_file), str(MC_TYPE),
         str(IS_PB_GOING_DIR), "0",  # ptHatSample is unused in pp mode.
         str(TRIGGER_ID), str(RECO_JET_SEL_METHOD), str(VERTEX_FILTER_SELECTION), "pp",
         str(jer_smearing_mode), str(int(use_eta_dependent_jer)),
+        # residualMode (ignored for MC) precedes the optional smeared-gen model argument.
+        *(() if smeared_gen_model == "none" else ("2", smeared_gen_model)),
     ]
 
 
@@ -59,7 +62,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="0=CMS hybrid, 1=forced stochastic, 2=truth-to-pseudo-reco.")
     parser.add_argument("--eta-dependent-jer", action="store_true", default=False,
                         help="Use eta-dependent resolution also for standard JER branches; default keeps base standard and eta-dependent Extra families in one run.")
+    parser.add_argument("--smeared-gen-model", default="none",
+                        help="none (default), auto (aux_files/pPb_8160/smeared_gen/smearedGenModel_pythia_cp5_pp.root) "
+                             "or a path; fills the smeared-gen response; requires JER mode 0.")
     args = parser.parse_args(argv)
+    if args.smeared_gen_model != "none" and args.jer_smearing_mode != 0:
+        parser.error("--smeared-gen-model requires --jer-smearing-mode 0")
     if args.workers < 1:
         parser.error("--workers must be at least 1")
     input_dir = args.input_dir.expanduser().resolve()
@@ -73,7 +81,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if input_dir == output_dir:
         parser.error("Input and output directories must differ")
     commands = [build_command(executable, path, output_dir / f"{path.stem}_hist.root",
-                              args.jer_smearing_mode, args.eta_dependent_jer)
+                              args.jer_smearing_mode, args.eta_dependent_jer, args.smeared_gen_model)
                 for path in inputs]
     workers = min(args.workers, os.cpu_count() or 1, len(commands))
     print(f"Found {len(commands)} files; using {workers} worker(s).")

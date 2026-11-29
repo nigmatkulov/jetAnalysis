@@ -117,3 +117,50 @@ class HighPtCapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProducerModelTwinTest(unittest.TestCase):
+    """The producer's SmearedGenModel (C++) must reproduce the Python model and sampler."""
+
+    @classmethod
+    def setUpClass(cls):
+        import re
+        from hist_analysis.python.notebook_setup import load_root
+        cls.ROOT = load_root(batch=True)
+        source = (REPO / "processForestSimple.C").read_text()
+        match = re.search(r"class SmearedGenModel \{.*?\n\};\n", source, re.S)
+        assert match, "SmearedGenModel class not found"
+        if not hasattr(cls.ROOT, "SmearedGenModel"):
+            cls.ROOT.gInterpreter.Declare(
+                '#include "TFile.h"\n#include "TH1.h"\n#include "TNamed.h"\n#include "TMath.h"\n#include <array>\n'
+                "#include <memory>\n#include <string>\n#include <vector>\n#include <algorithm>\n#include <stdexcept>\n"
+                "#include <cmath>\n" + match.group(0))
+        cls.paths = sorted((REPO / "aux_files" / "pPb_8160" / "smeared_gen").glob("smearedGenModel_*.root"))
+
+    def test_parameters_and_sampler_match_python(self):
+        self.assertEqual(len(self.paths), 5)
+        rng = np.random.default_rng(11)
+        for path in self.paths:
+            cpp = self.ROOT.SmearedGenModel(str(path))
+            efficiency, core, tails, _ = M.read_model(path)
+            pts = np.r_[rng.uniform(5., 1200., 300), [20., 30.5, 800., 1e4]]
+            etas = np.r_[rng.uniform(-4.5, 4.5, 300), [0., -2.6, 2.6, 4.0]]
+            us = rng.uniform(0., 1., len(pts))
+            for pt, eta, u in zip(pts, etas, us):
+                p = cpp.parameters(pt, eta)
+                a_l, n_l, a_r, n_r = (float(v) for v in tails.parameters(pt, eta))
+                expected = (float(efficiency(pt, eta)), float(core.mu(pt, eta)), float(core.sigma(pt, eta)), a_l, n_l, a_r, n_r)
+                got = (p.eff, p.mu, p.sigma, p.alphaL, p.nL, p.alphaR, p.nR)
+                np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-14, err_msg=f"{path.name} pt={pt} eta={eta}")
+                r_py = float(M.cb_inverse_cdf(u, *expected[1:]))
+                self.assertAlmostEqual(self.ROOT.SmearedGenModel.sampleR(u, p), r_py, delta=1e-9)
+
+    def test_cpp_draws_follow_the_model_cdf(self):
+        from scipy.stats import kstest
+        cpp = self.ROOT.SmearedGenModel(str(self.paths[0]))
+        rng = np.random.default_rng(20261128)
+        for pt, eta in ((35., 0.3), (120., -1.5), (600., 2.2), (60., 2.9)):
+            p = cpp.parameters(pt, eta)
+            draws = np.array([self.ROOT.SmearedGenModel.sampleR(u, p) for u in rng.random(200000)])
+            args = (p.mu, p.sigma, p.alphaL, p.nL, p.alphaR, p.nR)
+            self.assertGreater(kstest(draws, lambda r: M.cb_cdf(r, *args)).pvalue, 1e-3, f"pt={pt} eta={eta}")

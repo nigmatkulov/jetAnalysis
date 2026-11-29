@@ -24,6 +24,7 @@
 #include "TLeaf.h"
 #include "TNamed.h"
 #include "TVectorD.h"
+#include "TMD5.h"
 #include "TString.h"
 #include "THnSparse.h"
 
@@ -72,6 +73,9 @@ void usage() {
                 << "  [0|1|2]               JER mode: 0 hybrid (default), 1 stochastic, 2 truth-to-pseudo-reco\n"
                 << "  [0|1]                 Apply analysis-derived eta dependence to the selected JER mode (default: 0)\n"
                 << "  [0|1|2]               Data residual: 0 none, 1 old, 2 new (default); ignored for MC\n"
+                << "  [none|auto|<path>]    Smeared-gen response model (default none). auto = aux_files/pPb_8160/smeared_gen/\n"
+                << "                        smearedGenModel_<sample>.root relative to the working directory; MC, jet ID 2\n"
+                << "                        and hybrid JER mode only\n"
                 << RESET;
     exit(EXIT_FAILURE);
 }
@@ -316,6 +320,186 @@ class JESJERParametrisation {
         std::unique_ptr<TF1> fJERBase, fJESBase;
         std::vector<std::unique_ptr<TF1>> fJERVsEta, fJESVsEta;
 };
+
+//________________
+// Parametric detector model for the smeared-gen response (pass 1: pT only), read from
+// aux_files/pPb_8160/smeared_gen/smearedGenModel_<sample>.root and mirroring
+// hist_analysis/python/smeared_gen_model.py (EfficiencyModel, CoreModel, TailModel, cb_inverse_cdf):
+//   eff(pT, eta) = p0 exp(-(p1 / max(pT, ptMin))^p2), per detector-eta bin;
+//   R = pT(reco)/pT(gen) ~ Gaussian core (mu, sigma) with power-law tails (alphaL/R, nL/R),
+//       truncated to [0, 2]; mu, sigma at pTc = min(clamp(pT, hCorePtClamp), hCorePtMax[eta]);
+//       tails at ln pT clamped to hTailLnPtRange, alpha clamped to [0.5, 5].
+// Eta is the detector (lab, unflipped) eta of the gen jet.
+class SmearedGenModel {
+    public:
+        struct JetParameters {
+            double eff{0.}, mu{1.}, sigma{0.1}, alphaL{2.}, nL{5.}, alphaR{2.}, nR{5.};
+        };
+
+        explicit SmearedGenModel(const std::string &path) : fPath(path) {
+            std::unique_ptr<TFile> file(TFile::Open(path.c_str(), "READ"));
+            if (!file || file->IsZombie()) throw std::runtime_error("SmearedGenModel: cannot open " + path);
+            auto hist = [&](const char *name) {
+                auto *h = dynamic_cast<TH1 *>(file->Get(name));
+                if (!h) throw std::runtime_error(std::string("SmearedGenModel: missing ") + name + " in " + path);
+                return h;
+            };
+            auto edges = [](const TH1 *h) {
+                std::vector<double> e;
+                for (int i = 1; i <= h->GetNbinsX() + 1; ++i) e.push_back(h->GetXaxis()->GetBinLowEdge(i));
+                return e;
+            };
+            auto contents = [](const TH1 *h) {
+                std::vector<double> c;
+                for (int i = 1; i <= h->GetNbinsX(); ++i) c.push_back(h->GetBinContent(i));
+                return c;
+            };
+            auto sameEdges = [&](const std::vector<double> &reference, const char *name) {
+                if (edges(hist(name)) != reference)
+                    throw std::runtime_error(std::string("SmearedGenModel: inconsistent binning of ") + name + " in " + path);
+                return contents(hist(name));
+            };
+            fEffEdges = edges(hist("hEffP0"));
+            fEffP0 = contents(hist("hEffP0"));
+            fEffP1 = sameEdges(fEffEdges, "hEffP1");
+            fEffP2 = sameEdges(fEffEdges, "hEffP2");
+            fEffPtMin = contents(hist("hEffPtMin")).at(0);
+            fCoreEdges = edges(hist("hJesC0"));
+            fJesC0 = contents(hist("hJesC0"));
+            fJesC1 = sameEdges(fCoreEdges, "hJesC1");
+            fJesC2 = sameEdges(fCoreEdges, "hJesC2");
+            fJerN = sameEdges(fCoreEdges, "hJerN");
+            fJerS = sameEdges(fCoreEdges, "hJerS");
+            fJerC = sameEdges(fCoreEdges, "hJerC");
+            fCorePtMax = sameEdges(fCoreEdges, "hCorePtMax");
+            const std::vector<double> clamp = contents(hist("hCorePtClamp"));
+            fCorePtLow = clamp.at(0);
+            fCorePtHigh = clamp.at(1);
+            fTailEdges = edges(hist("hTailNL"));
+            fTailNL = contents(hist("hTailNL"));
+            fTailNR = sameEdges(fTailEdges, "hTailNR");
+            for (int k = 0; k < 3; ++k) {
+                fTailAL[k] = sameEdges(fTailEdges, Form("hTailAL%d", k));
+                fTailAR[k] = sameEdges(fTailEdges, Form("hTailAR%d", k));
+            }
+            const std::vector<double> lnRange = contents(hist("hTailLnPtRange"));
+            fLnPtLow = lnRange.at(0);
+            fLnPtHigh = lnRange.at(1);
+            if (auto *version = dynamic_cast<TNamed *>(file->Get("modelVersion"))) fVersion = version->GetTitle();
+            if (auto *md5 = dynamic_cast<TNamed *>(file->Get("provenance_inputMD5"))) fInputMd5 = md5->GetTitle();
+            if (!(fCorePtLow > 0. && fCorePtHigh > fCorePtLow && fLnPtHigh >= fLnPtLow && fEffPtMin > 0.)) {
+                throw std::runtime_error("SmearedGenModel: invalid clamp ranges in " + path);
+            }
+        }
+
+        static size_t row(const std::vector<double> &edges, const double eta) {
+            const double x = std::min(std::max(eta, edges.front()), edges.back() - 1e-9);
+            const long i = static_cast<long>(std::upper_bound(edges.begin(), edges.end(), x) - edges.begin()) - 1;
+            return static_cast<size_t>(std::min(std::max(i, 0L), static_cast<long>(edges.size()) - 2));
+        }
+
+        double efficiency(const double pt, const double eta) const {
+            const size_t i = row(fEffEdges, eta);
+            const double x = std::max(std::max(pt, fEffPtMin), 1e-6);
+            return fEffP0[i] * std::exp(-std::pow(fEffP1[i] / x, fEffP2[i]));
+        }
+
+        double cappedPt(const double pt, const double eta) const {
+            return std::min(std::min(std::max(pt, fCorePtLow), fCorePtHigh), fCorePtMax[row(fCoreEdges, eta)]);
+        }
+
+        double mu(const double pt, const double eta) const {
+            const size_t i = row(fCoreEdges, eta);
+            const double x = std::log(cappedPt(pt, eta));
+            return fJesC0[i] + fJesC1[i] * x + fJesC2[i] * x * x;
+        }
+
+        double sigma(const double pt, const double eta) const {
+            const size_t i = row(fCoreEdges, eta);
+            const double p = cappedPt(pt, eta);
+            const double n = fJerN[i], s = fJerS[i], c = fJerC[i];
+            return std::sqrt(std::max(n * std::abs(n) / (p * p) + s * s / p + c * c, 1e-12));
+        }
+
+        void tails(const double pt, const double eta, double &aL, double &nL, double &aR, double &nR) const {
+            const size_t i = row(fTailEdges, eta);
+            const double x = std::min(std::max(std::log(pt), fLnPtLow), fLnPtHigh);
+            aL = std::min(std::max(fTailAL[0][i] + fTailAL[1][i] * x + fTailAL[2][i] * x * x, 0.5), 5.0);
+            aR = std::min(std::max(fTailAR[0][i] + fTailAR[1][i] * x + fTailAR[2][i] * x * x, 0.5), 5.0);
+            nL = fTailNL[i];
+            nR = fTailNR[i];
+        }
+
+        JetParameters parameters(const double pt, const double eta) const {
+            JetParameters p;
+            p.eff = efficiency(pt, eta);
+            p.mu = mu(pt, eta);
+            p.sigma = sigma(pt, eta);
+            tails(pt, eta, p.alphaL, p.nL, p.alphaR, p.nR);
+            return p;
+        }
+
+        // Closed-form inverse CDF of the core + power-law density truncated to [rMin, rMax].
+        static double sampleR(double u, const JetParameters &p, const double rMin = 0., const double rMax = 2.) {
+            const double aL = p.alphaL, nL = p.nL, aR = p.alphaR, nR = p.nR;
+            const double sqrtHalfPi = std::sqrt(TMath::Pi() / 2.);
+            const double erfAL = std::erf(aL / std::sqrt(2.));
+            const double iLeft = std::exp(-0.5 * aL * aL) * (nL / aL) / (nL - 1.);
+            const double iCore = sqrtHalfPi * (std::erf(aR / std::sqrt(2.)) + erfAL);
+            const double iRight = std::exp(-0.5 * aR * aR) * (nR / aR) / (nR - 1.);
+            const double total = iLeft + iCore + iRight;
+            auto logNorm = [](double a, double n) { return n * std::log(n / a) - 0.5 * a * a; };
+            auto rawCdf = [&](double t) {
+                if (t < -aL) {
+                    return std::exp(logNorm(aL, nL) + (1. - nL) * std::log(std::max(nL / aL - aL - t, 1e-300))) / (nL - 1.);
+                }
+                if (t <= aR) return iLeft + sqrtHalfPi * (std::erf(t / std::sqrt(2.)) + erfAL);
+                return total - std::exp(logNorm(aR, nR) + (1. - nR) * std::log(std::max(nR / aR - aR + t, 1e-300))) / (nR - 1.);
+            };
+            u = std::min(std::max(u, 1e-15), 1. - 1e-15);
+            const double lo = rawCdf((rMin - p.mu) / p.sigma);
+            const double hi = rawCdf((rMax - p.mu) / p.sigma);
+            const double c = lo + u * (hi - lo);
+            double t{0.};
+            if (c <= iLeft) {
+                t = nL / aL - aL - std::exp((std::log(c * (nL - 1.)) - logNorm(aL, nL)) / (1. - nL));
+            }
+            else if (c <= iLeft + iCore) {
+                const double arg = std::min(std::max((c - iLeft) / sqrtHalfPi - erfAL, -1. + 1e-16), 1. - 1e-16);
+                t = std::sqrt(2.) * TMath::ErfInverse(arg);
+            }
+            else {
+                t = std::exp((std::log((total - c) * (nR - 1.)) - logNorm(aR, nR)) / (1. - nR)) - (nR / aR - aR);
+            }
+            return std::min(std::max(p.mu + p.sigma * t, rMin), rMax);
+        }
+
+        const std::string &path() const { return fPath; }
+        const std::string &version() const { return fVersion; }
+        const std::string &inputMd5() const { return fInputMd5; }
+
+    private:
+        std::string fPath;
+        std::string fVersion{"unknown"};
+        std::string fInputMd5{"unknown"};
+        std::vector<double> fEffEdges, fEffP0, fEffP1, fEffP2;
+        double fEffPtMin{20.};
+        std::vector<double> fCoreEdges, fJesC0, fJesC1, fJesC2, fJerN, fJerS, fJerC, fCorePtMax;
+        double fCorePtLow{30.5}, fCorePtHigh{800.};
+        std::vector<double> fTailEdges, fTailNL, fTailNR;
+        std::array<std::vector<double>, 3> fTailAL, fTailAR;
+        double fLnPtLow{0.}, fLnPtHigh{10.};
+};
+
+// Smeared-gen response configuration (set in main before booking; nullptr = feature off).
+std::unique_ptr<SmearedGenModel> gSmearedGenModel{};
+std::string gSmearedGenContract{};
+// Hash-round offsets of the smeared-gen random streams (normalDeviate). Reserved elsewhere:
+// 0 .. nSmearRuns*nGen (gen-dijet smearing), 4000000 + (gen smeared with JES/JER family).
+constexpr int kSmearedGenReplicas = 20;
+constexpr int kSmearedGenResponseRound = 1000000;
+constexpr int kSmearedGenEfficiencyRound = 2000000;
+constexpr int kSmearedGenStochasticRound = 3000000;
 
 //________________
 class JERSmearingHelper {
@@ -745,6 +929,14 @@ struct Histograms {
     ExtendedUnfoldingHistograms unfoldingExtendedJerDefExtra;
     ExtendedUnfoldingHistograms unfoldingExtendedControlled;
     ExtendedUnfoldingHistograms unfoldingExtendedStudied;
+    // Smeared-gen response (booked and written only when a smeared-gen model is loaded)
+    ExtendedUnfoldingHistograms unfoldingExtendedSmearedGen;
+    ExtendedUnfoldingHistograms unfoldingExtendedSmearedGenControlled;
+    ExtendedUnfoldingHistograms unfoldingExtendedSmearedGenStudied;
+    std::unique_ptr<TH3D> hGenInclusiveJetJESSmearedGenModelPtEta;  // pT'/pT_gen per kept pseudo-jet
+    // Per-jet reco-ref eta/phi residuals (MC, always), input for eta smearing (pass 2)
+    std::unique_ptr<TH3D> hRecoInclusiveJetDeltaEtaRefPtEta;
+    std::unique_ptr<TH3D> hRecoInclusiveJetDeltaPhiRefPtEta;
 
     UnfoldingPairHistograms unfoldingPairs;
     UnfoldingPairHistograms unfoldingPairsJerDefExtra;
@@ -1639,6 +1831,11 @@ void createHistograms(Histograms &hs, const bool &isMc = false) {
             createExtended(hs.unfoldingExtendedJerDefExtra, "JerDefExtra");
             createExtended(hs.unfoldingExtendedControlled, "ControlledSample");
             createExtended(hs.unfoldingExtendedStudied, "StudiedSample");
+            if (gSmearedGenModel) {
+                createExtended(hs.unfoldingExtendedSmearedGen, "SmearedGen");
+                createExtended(hs.unfoldingExtendedSmearedGenControlled, "SmearedGenControlledSample");
+                createExtended(hs.unfoldingExtendedSmearedGenStudied, "SmearedGenStudiedSample");
+            }
 
             // Response matrix and missing dijets histograms
             hs.hGenDijetPtEtaCMVsRecoPtEtaCMArr[iCut] = std::make_unique<THnSparseF>(Form("hGenDijetPtEtaCMVsRecoPtEtaCM_%d", iCut), 
@@ -2043,6 +2240,30 @@ void createHistograms(Histograms &hs, const bool &isMc = false) {
                                                                     nJetPtBins, jetPtBins[0], jetPtBins[1],
                                                                     nJetEtaBins, jetEtaBins[0], jetEtaBins[1]);
         hs.hRecoInclusiveJetJESPtEta->Sumw2();
+        {
+            // Delta (reco - ref) eta and phi vs ref pT and ref eta (lab, unflipped), for eta smearing.
+            const int nDelta = 160, nRefEta = 104;
+            std::vector<double> deltaEdges(nDelta + 1), refEtaEdges(nRefEta + 1);
+            for (int i = 0; i <= nDelta; ++i) deltaEdges[i] = -0.4 + 0.8 * i / nDelta;
+            for (int i = 0; i <= nRefEta; ++i) refEtaEdges[i] = -5.2 + 10.4 * i / nRefEta;
+            const std::vector<double> refPtEdges{10., 30., 50., 80., 100., 120., 150., 180., 220., 280., 350., 450., 540., 1010.};
+            hs.hRecoInclusiveJetDeltaEtaRefPtEta = std::make_unique<TH3D>("hRecoInclusiveJetDeltaEtaRefPtEta",
+                "Matched reco jet #eta^{reco} - #eta^{ref} vs ref p_{T} vs ref #eta (lab, unflipped);#eta^{reco}-#eta^{ref};p_{T}^{ref} (GeV);#eta^{ref}",
+                nDelta, deltaEdges.data(), static_cast<int>(refPtEdges.size()) - 1, refPtEdges.data(), nRefEta, refEtaEdges.data());
+            hs.hRecoInclusiveJetDeltaEtaRefPtEta->Sumw2();
+            hs.hRecoInclusiveJetDeltaPhiRefPtEta = std::make_unique<TH3D>("hRecoInclusiveJetDeltaPhiRefPtEta",
+                "Matched reco jet #phi^{reco} - #phi^{ref} (wrapped) vs ref p_{T} vs ref #eta (lab, unflipped);#phi^{reco}-#phi^{ref};p_{T}^{ref} (GeV);#eta^{ref}",
+                nDelta, deltaEdges.data(), static_cast<int>(refPtEdges.size()) - 1, refPtEdges.data(), nRefEta, refEtaEdges.data());
+            hs.hRecoInclusiveJetDeltaPhiRefPtEta->Sumw2();
+        }
+        if (gSmearedGenModel) {
+            hs.hGenInclusiveJetJESSmearedGenModelPtEta = std::make_unique<TH3D>("hGenInclusiveJetJESSmearedGenModelPtEta",
+                "Smeared-gen pseudo-jet p_{T}'/p_{T}^{gen} (kept jets, weight/20 per replica);p_{T}'/p_{T}^{gen};p_{T}^{gen} (GeV);#eta^{gen}",
+                nJetJESBins, jetJESBins[0], jetJESBins[1],
+                nJetPtBins, jetPtBins[0], jetPtBins[1],
+                nJetEtaBins, jetEtaBins[0], jetEtaBins[1]);
+            hs.hGenInclusiveJetJESSmearedGenModelPtEta->Sumw2();
+        }
 
         hs.hRecoInclusiveJetJESDefNoSFPtEta = std::make_unique<TH3D>("hRecoInclusiveJetJESDefNoSFPtEta", 
                                                                     "Reco jet JES default (reco/ref) vs pT vs #eta (standard bins, no scaling);p_{T}^{reco}/p_{T}^{ref};p_{T} (GeV);#eta",
@@ -3522,6 +3743,10 @@ void processRecoJets(const bool isPp, const bool &isPbGoing, const bool &isMc, c
                 hs.hRecoInclusiveJetPtEtaLabMatched->Fill(recoJet.recoPt, recoJetEtaLabFlipped, weight);
                 // Fill histogram for JES and JER extraction
                 hs.hRecoInclusiveJetJESPtEta->Fill(recoJet.recoPt / recoJet.refPt, recoJet.refPt, recoJet.refEta, weight);
+                hs.hRecoInclusiveJetDeltaEtaRefPtEta->Fill(recoJet.recoEta - recoJet.refEta, recoJet.refPt, recoJet.refEta, weight);
+                hs.hRecoInclusiveJetDeltaPhiRefPtEta->Fill(
+                    std::remainder(static_cast<double>(recoJet.recoPhi - recoJet.refPhi), TMath::TwoPi()),
+                    recoJet.refPt, recoJet.refEta, weight);
 
                 // Fill reference jet histograms
                 hs.hRefInclusiveJetPtEtaStdBins->Fill(recoJet.refPt, recoJet.refEta, weight);
@@ -4094,6 +4319,9 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
                "truth/miss axes=genPt,genEta,truthCategory; preserve coordinate flow bins"));
         writeChecked(TNamed("jerSmearingMode", jerModeName));
         writeChecked(TNamed("useEtaDependentJER", useEtaDependentJER ? "true" : "false"));
+        if (gSmearedGenModel) {
+            writeChecked(TNamed("unfoldingExtendedSmearedGenContract", gSmearedGenContract.c_str()));
+        }
         if (!gJesJerParametrisationProvenance.empty()) {
             writeChecked(TNamed("jesJerParametrisation", gJesJerParametrisationProvenance.c_str()));
         }
@@ -4176,6 +4404,19 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
                 writeChecked(*extended->measured[iCut]);
                 writeChecked(*extended->matchedMeasured[iCut]);
                 writeChecked(*extended->fake[iCut]);
+            }
+
+            if (gSmearedGenModel) {
+                for (auto *extended : {&hs.unfoldingExtendedSmearedGen, &hs.unfoldingExtendedSmearedGenControlled,
+                                       &hs.unfoldingExtendedSmearedGenStudied}) {
+                    writeChecked(*extended->response[iCut]);
+                    writeChecked(*extended->truth[iCut]);
+                    writeChecked(*extended->matchedTruth[iCut]);
+                    writeChecked(*extended->miss[iCut]);
+                    writeChecked(*extended->measured[iCut]);
+                    writeChecked(*extended->matchedMeasured[iCut]);
+                    writeChecked(*extended->fake[iCut]);
+                }
             }
 
             for (auto *pairs : {&hs.unfoldingPairs, &hs.unfoldingPairsJerDefExtra,
@@ -4297,6 +4538,9 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
     writeChecked(*hs.hRecoInclusiveJetPtEtaStdBins);
     if (isMc) {
         writeChecked(*hs.hRecoInclusiveJetJESPtEta);
+        writeChecked(*hs.hRecoInclusiveJetDeltaEtaRefPtEta);
+        writeChecked(*hs.hRecoInclusiveJetDeltaPhiRefPtEta);
+        if (hs.hGenInclusiveJetJESSmearedGenModelPtEta) writeChecked(*hs.hGenInclusiveJetJESSmearedGenModelPtEta);
         writeChecked(*hs.hRecoInclusiveJetPtEtaLabMatched);
         writeChecked(*hs.hRecoInclusiveJetPtEtaLabUnmatched);
         writeChecked(*hs.hRecoInclusiveJetJESDefNoSFPtEta);
@@ -4363,6 +4607,127 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
         throw std::runtime_error("Failed closing ROOT output file: " + std::string(oFileName.Data()));
     }
     std::cout << GREEN << "\t[DONE]" << RESET << std::endl;
+}
+
+//________________
+/// Smeared-gen extended response (pass 1, pT only). Truth is the same global gen-leading
+/// pair, weight and controlled/studied flag as the nominal extended response
+/// (prepareUnfolding::fillExtended); genJets is already sorted by pT. Each of
+/// kSmearedGenReplicas replicas keeps every gen jet with the model efficiency, draws its
+/// response R from the model, and applies the nominal hybrid JER smearing (jerMomenta[4]:
+/// Def SF, matched/unmatched branch via smearRecoMomentum) with R*pT as reco and pT as ref.
+/// Eta/phi are the gen values. Passing replicas are grouped by measured bin and filled once
+/// per bin with weight w*k/N (exact Sumw2 for same-event replicas in the native binning).
+void fillSmearedGenResponse(const bool isPp, const bool isPbGoing, const bool isMc, const double weight,
+                            const std::vector<GenJet> &genJets, Histograms &hs,
+                            const JERSmearingHelper &jer, const bool useEtaDependentJER) {
+    if (!gSmearedGenModel || !isMc || genJets.size() < 2) return;
+    const SmearedGenModel &model = *gSmearedGenModel;
+    const int nJets = static_cast<int>(genJets.size());
+
+    // Truth: identical expressions (and float precision) to prepareUnfolding.
+    const float genLeadingJetPt = genJets[0].pt;
+    const float genSubleadingJetPt = genJets[1].pt;
+    const float genLeadingJetEtaCM = etaCM(genJets[0].eta, analysis_contract::kNominalEtaShift, isPbGoing, isMc, isPp);
+    const float genSubleadingJetEtaCM = etaCM(genJets[1].eta, analysis_contract::kNominalEtaShift, isPbGoing, isMc, isPp);
+    const float genDijetPtAve = 0.5 * (genLeadingJetPt + genSubleadingJetPt);
+    const float genDijetEtaCM = 0.5 * (genLeadingJetEtaCM + genSubleadingJetEtaCM);
+    const float genDijetDeltaPhi = deltaPhi(genJets[0].phi, genJets[1].phi);
+
+    // Per-jet model parameters and fixed quantities, computed once.
+    std::vector<SmearedGenModel::JetParameters> parameters(nJets);
+    std::vector<double> scaleFactor(nJets);
+    std::vector<float> jetEtaCM(nJets);
+    for (int i = 0; i < nJets; ++i) {
+        parameters[i] = model.parameters(genJets[i].pt, genJets[i].eta);
+        scaleFactor[i] = jer.JERScaleFactorSystematics(genJets[i].eta, 0);
+        jetEtaCM[i] = etaCM(genJets[i].eta, analysis_contract::kNominalEtaShift, isPbGoing, isMc, isPp);
+    }
+    auto uniform = [](double z) { return 0.5 * std::erfc(-z / std::sqrt(2.)); };
+
+    // Reco pair per replica: (pass per cut, ptAve, etaCM)
+    struct ReplicaPair { bool valid{false}; float ptAve{0.f}; float etaCM{0.f}; std::array<bool, nEtaCuts> pass{}; };
+    std::array<ReplicaPair, kSmearedGenReplicas> replicas{};
+    std::vector<float> smearedPt(nJets);
+    std::vector<char> kept(nJets);
+    const double replicaWeight = weight / kSmearedGenReplicas;
+    for (int r = 0; r < kSmearedGenReplicas; ++r) {
+        int nKept{0};
+        for (int i = 0; i < nJets; ++i) {
+            const auto &jet = genJets[i];
+            const int round = r * nJets + i;
+            kept[i] = 0;
+            const double uEff = uniform(jer.normalDeviate(jet.pt, jet.eta, eventRho, run, lumi, evt,
+                                                          kSmearedGenEfficiencyRound + round));
+            if (!(uEff < parameters[i].eff)) continue;
+            const double uResponse = uniform(jer.normalDeviate(jet.pt, jet.eta, eventRho, run, lumi, evt,
+                                                               kSmearedGenResponseRound + round));
+            const double response = SmearedGenModel::sampleR(uResponse, parameters[i]);
+            const float rawPt = static_cast<float>(response * jet.pt);
+            const double resolution = jer.resolution(rawPt, jet.eta, useEtaDependentJER);
+            const bool goodMatch = std::abs(rawPt - jet.pt) < 3.0 * resolution * rawPt;
+            const double normal = jer.normalDeviate(jet.pt, jet.eta, eventRho, run, lumi, evt,
+                                                    kSmearedGenStochasticRound + round);
+            smearedPt[i] = jer.smearRecoMomentum(rawPt, jet.pt, jet.eta, scaleFactor[i], useEtaDependentJER,
+                                                 JERSmearingMode::Hybrid, goodMatch, normal);
+            kept[i] = 1;
+            ++nKept;
+            if (hs.hGenInclusiveJetJESSmearedGenModelPtEta)
+                hs.hGenInclusiveJetJESSmearedGenModelPtEta->Fill(smearedPt[i] / jet.pt, jet.pt, jet.eta, replicaWeight);
+        }
+        if (nKept < 2) continue;
+        // Leading two kept pseudo-jets by smeared pT; ties resolved by the lower index (gen order).
+        int lead = -1, sub = -1;
+        for (int i = 0; i < nJets; ++i) {
+            if (!kept[i]) continue;
+            if (lead < 0 || smearedPt[i] > smearedPt[lead]) { sub = lead; lead = i; }
+            else if (sub < 0 || smearedPt[i] > smearedPt[sub]) { sub = i; }
+        }
+        auto &pair = replicas[r];
+        pair.valid = true;
+        pair.ptAve = 0.5 * (smearedPt[lead] + smearedPt[sub]);
+        pair.etaCM = 0.5 * (jetEtaCM[lead] + jetEtaCM[sub]);
+        const float dphi = deltaPhi(genJets[lead].phi, genJets[sub].phi);
+        for (int iCut = 0; iCut < nEtaCuts; ++iCut) {
+            pair.pass[iCut] = analysis_contract::passesDijetSelection(
+                smearedPt[lead], smearedPt[sub], jetEtaCM[lead], jetEtaCM[sub], dphi, etaCuts[iCut]);
+        }
+    }
+
+    for (int iCut = 0; iCut < nEtaCuts; ++iCut) {
+        const bool genPairPass = analysis_contract::passesDijetSelection(
+            genLeadingJetPt, genSubleadingJetPt, genLeadingJetEtaCM, genSubleadingJetEtaCM,
+            genDijetDeltaPhi, etaCuts[iCut]);
+        const double truthPoint[3] = {genDijetPtAve, genDijetEtaCM, genPairPass ? 2. : 1.};
+        // Group passing replicas by measured bin (identical binning to the response reco axes).
+        std::vector<std::pair<int, int>> binCount;   // (global bin, k)
+        std::vector<std::pair<float, float>> binPoint;
+        int nPass{0};
+        const TH2D *binning = hs.unfoldingExtendedSmearedGen.measured[iCut].get();
+        for (const auto &pair : replicas) {
+            if (!pair.valid || !pair.pass[iCut]) continue;
+            ++nPass;
+            const int bin = binning->FindFixBin(pair.ptAve, pair.etaCM);
+            auto found = std::find_if(binCount.begin(), binCount.end(), [bin](const auto &e) { return e.first == bin; });
+            if (found == binCount.end()) { binCount.emplace_back(bin, 1); binPoint.emplace_back(pair.ptAve, pair.etaCM); }
+            else ++found->second;
+        }
+        auto fill = [&](ExtendedUnfoldingHistograms &extended) {
+            extended.truth[iCut]->Fill(truthPoint, weight);
+            for (size_t b = 0; b < binCount.size(); ++b) {
+                const double w = weight * binCount[b].second / kSmearedGenReplicas;
+                const double responsePoint[5] = {genDijetPtAve, genDijetEtaCM, binPoint[b].first, binPoint[b].second, truthPoint[2]};
+                extended.response[iCut]->Fill(responsePoint, w);
+                extended.matchedMeasured[iCut]->Fill(binPoint[b].first, binPoint[b].second, w);
+                extended.measured[iCut]->Fill(binPoint[b].first, binPoint[b].second, w);
+            }
+            if (nPass > 0) extended.matchedTruth[iCut]->Fill(truthPoint, weight * nPass / kSmearedGenReplicas);
+            if (nPass < kSmearedGenReplicas)
+                extended.miss[iCut]->Fill(truthPoint, weight * (kSmearedGenReplicas - nPass) / kSmearedGenReplicas);
+        };
+        fill(hs.unfoldingExtendedSmearedGen);
+        fill(isFillControlledSample ? hs.unfoldingExtendedSmearedGenControlled : hs.unfoldingExtendedSmearedGenStudied);
+    }
 }
 
 //________________
@@ -4549,6 +4914,10 @@ void processEvents(const bool isPp, const bool &isPbGoing, const bool &isMc, con
         processRecoJets(isPp, isPbGoing, isMc, weight, recoJets, hs, jeu, jetSelectionMethod, ptHat);
         processRecoDijets(isPp, isPbGoing, isMc, weight, recoJets, genJets, hs,
                           fJerSmearingHelper.get(), jerSmearingMode, useEtaDependentJER);
+        if (isMc && gSmearedGenModel) {
+            fillSmearedGenResponse(isPp, isPbGoing, isMc, weight, genJets, hs, *fJerSmearingHelper,
+                                   useEtaDependentJER);
+        }
     } // for (Long64_t iEntry = 0; iEntry < nEntries; ++iEntry)
 
     std::cout << Form("Processed %d events, of which %d passed selection.", nEventsProcessed, nGoodEvents) << std::endl;
@@ -4576,7 +4945,8 @@ void processForestSimple( const char* input = "", const char* output = "",
                           int mcType = 2, int isPbGoingDir = 1, int ptHatSample = 50,
                           int triggerId = 0, int recoJetSelMethod = 2,
                           int vertexFilterSelection = 0, const char* collisionSystem = "pPb",
-                          int jerSmearingMode = 0, int useEtaDependentJER = 0, int residualMode = 2 ) {
+                          int jerSmearingMode = 0, int useEtaDependentJER = 0, int residualMode = 2,
+                          const char* smearedGenModel = "" ) {
 
     const char *path2auxFiles = "./aux_files/pPb_8160";
 #else
@@ -4594,8 +4964,9 @@ int main(int argc, char* argv[]) {
     int jerSmearingMode = {0};
     int useEtaDependentJER = {0};
     int residualMode = {2};
+    const char* smearedGenModel = "";
 
-    if (argc < 9 || argc > 13) {
+    if (argc < 9 || argc > 14) {
         std::cerr << RED << "Incorrect number of input parameters. Terminating." << RESET << std::endl;
         usage();
     }
@@ -4615,7 +4986,7 @@ int main(int argc, char* argv[]) {
     }
     if (argc >= 12) useEtaDependentJER = std::atoi(argv[11]);
 
-    if (argc == 13) {
+    if (argc >= 13) {
         const std::string value(argv[12]);
         if (value != "0" && value != "1" && value != "2") {
             std::cerr << RED << "Invalid residualMode. Must be 0 (none), 1 (old), or 2 (new)." << RESET << std::endl;
@@ -4623,6 +4994,7 @@ int main(int argc, char* argv[]) {
         }
         residualMode = std::atoi(argv[12]);
     }
+    if (argc == 14) smearedGenModel = argv[13];
 
     const char *path2auxFiles = "./aux_files/pPb_8160";
 #endif
@@ -4785,6 +5157,46 @@ int main(int argc, char* argv[]) {
     auto skimTree = std::make_unique<TChain>("skimanalysis/HltTree");
     auto jetTree = std::make_unique<TChain>("ak4PFJetAnalyzer/t");
     setupInput(fname, *mainTree, *eventTree, *skimTree, *jetTree, isMc, isPp);
+
+    // Smeared-gen response model (optional; must be known before booking).
+    {
+        const std::string modelArgument = smearedGenModel ? smearedGenModel : "";
+        if (!modelArgument.empty() && modelArgument != "none") {
+            if (!isMc) {
+                std::cout << "Smeared-gen model ignored: data input." << std::endl;
+            }
+            else if (recoJetSelMethod != 2) {
+                std::cout << "NOTICE: smeared-gen response disabled for recoJetSelMethod " << recoJetSelMethod
+                          << " (model derived for jet ID method 2); processing as without the model." << std::endl;
+            }
+            else {
+                if (jerSmearingMode != 0) {
+                    throw std::runtime_error("Smeared-gen response requires jerSmearingMode 0 (hybrid)");
+                }
+                const std::string sample = isPp ? std::string("pythia_cp5_pp")
+                    : std::string(isPythia ? "pythia_" : "embedding_") + (isPbGoing ? "Pbgoing" : "pgoing");
+                const std::string modelPath = modelArgument == "auto"
+                    ? "aux_files/pPb_8160/smeared_gen/smearedGenModel_" + sample + ".root" : modelArgument;
+                gSmearedGenModel = std::make_unique<SmearedGenModel>(modelPath);
+                std::unique_ptr<TMD5> md5(TMD5::FileChecksum(modelPath.c_str()));
+                gSmearedGenContract = "v1 (pass 1, pT only): model " + modelPath + "; model md5 " +
+                    (md5 ? std::string(md5->AsString()) : std::string("unknown")) + "; " + gSmearedGenModel->version() +
+                    "; model input md5 " + gSmearedGenModel->inputMd5() + "; sample " + sample +
+                    "; replicas " + std::to_string(kSmearedGenReplicas) +
+                    "; hash rounds response " + std::to_string(kSmearedGenResponseRound) +
+                    " efficiency " + std::to_string(kSmearedGenEfficiencyRound) +
+                    " stochastic " + std::to_string(kSmearedGenStochasticRound) +
+                    "; JER SF Def at gen eta, hybrid branch via smearRecoMomentum (no dR part of the match)" +
+                    "; jerSmearingMode " + std::to_string(jerSmearingMode) +
+                    "; useEtaDependentJER " + std::to_string(useEtaDependentJER) +
+                    "; recoJetSelMethod " + std::to_string(recoJetSelMethod) +
+                    "; eta/phi smearing off (pass 1: not for the eta dimension)" +
+                    "; truth = nominal extended truth; measured filled once per bin with w*k/N" +
+                    "; limitations: no fake/UE jets, parameters fitted on the same MC, w*k/N exact only in native bins";
+                std::cout << "Smeared-gen response model: " << modelPath << " (" << gSmearedGenModel->version() << ")" << std::endl;
+            }
+        }
+    }
 
     ///////////////////////
     // Create histograms //
