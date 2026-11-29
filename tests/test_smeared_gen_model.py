@@ -135,7 +135,18 @@ class ProducerModelTwinTest(unittest.TestCase):
                 '#include "TFile.h"\n#include "TH1.h"\n#include "TNamed.h"\n#include "TMath.h"\n#include <array>\n'
                 "#include <memory>\n#include <string>\n#include <vector>\n#include <algorithm>\n#include <stdexcept>\n"
                 "#include <cmath>\n" + match.group(0))
-        cls.paths = sorted((REPO / "aux_files" / "pPb_8160" / "smeared_gen").glob("smearedGenModel_*.root"))
+        # The producer class requires v3 files (angular keys); build v3 copies of the committed files.
+        import tempfile
+        try:
+            from test_smeared_gen_angular import v3_files          # unittest discover -s tests
+        except ModuleNotFoundError:
+            from tests.test_smeared_gen_angular import v3_files    # python -m unittest tests.<module>
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.paths = v3_files(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
 
     def test_parameters_and_sampler_match_python(self):
         self.assertEqual(len(self.paths), 5)

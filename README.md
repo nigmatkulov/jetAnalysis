@@ -894,7 +894,7 @@ root -l -b -q -e 'gROOT->ProcessLine(".L JetCorrector.cc"); gROOT->ProcessLine("
 ```
 Existing notebooks require a new category-aware consumer to use these objects.
 
-### Smeared-gen response (pass 1)
+### Smeared-gen response (pass 2)
 
 With `smearedGenModel` set, MC production also fills
 `hUnfoldingExtended{Response,Truth,MatchedTruth,Miss,Measured,MatchedMeasured,Fake}SmearedGen{,ControlledSample,StudiedSample}_<cut>`,
@@ -902,22 +902,47 @@ a high-statistics extended response built from gen jets alone:
 - **Truth:** the same pair, weight and controlled/studied split as the nominal extended truth,
   so the truth histograms are identical.
 - **Pseudo-reco:** 20 replicas per event. In each, every gen jet is kept with the model
-  efficiency, its response is drawn from the model core and tails (detector eta), and the
-  nominal hybrid JER smearing is applied (Def scale factor at gen eta, matched/unmatched branch).
-- **Selection:** the leading pseudo-jet pair then passes the same dijet selection.
+  efficiency. It then gets eta' = eta + Delta eta and phi' = phi + Delta phi from the model,
+  with Delta eta truncated so that |eta'| <= 3 (the jet-ID range). Its response is drawn from
+  the model core and tails, and the nominal hybrid JER smearing is applied, with resolution
+  and the Def scale factor at eta'; the matched/unmatched branch uses the pT term only.
+  All model parameters are evaluated at gen pT and gen detector eta.
+- **Selection:** the leading pseudo-jet pair then passes the same dijet selection, with
+  eta_CM from eta' and Delta phi from phi'.
 - **Fill:** passing replicas fill each measured bin once with weight `w*k/20`.
+
+The model file (`smearedGenModel_<sample>.root`, version `smearedGenModel v3`) is written by
+`py-env/bin/python -m hist_analysis.python.smeared_gen_model --producer-base <base> --output-dir <dir>`.
+The angular part (`hist_analysis/python/smeared_gen_angular.py`) is fitted to
+`hRecoInclusiveJetDelta{Eta,Phi}RefPtEta`:
+- the core mean is `d0 + d1 x + d2 x^2 + d3/pT` with `x = ln pT`;
+- the core width uses the N, S, C form;
+- both are fitted per 0.1 detector-eta row up to |eta| = 3, plus the rows 3.0-3.2;
+- the tails have the same form as for R;
+- the core is calibrated iteratively, so that the fitted estimator closes on the model.
+
+The producer rejects model files without the angular keys (v2).
+
+Random streams (hash rounds): 1e6 response, 2e6 efficiency, 3e6 stochastic JER, 5e6 Delta eta,
+6e6 Delta phi; 4e6 belongs to the gen x (JES, JER) family.
 
 Also written:
 - `hGenInclusiveJetJESSmearedGenModelPtEta`: per-jet pT'/pT_gen, compare with
   `hRecoInclusiveJetJESDefPtEta`;
+- `hGenInclusiveJetDelta{Eta,Phi}SmearedGenModelPtEta`: per-jet eta'-eta and phi'-phi of the
+  kept pseudo-jets, on the axes of `hRecoInclusiveJetDelta{Eta,Phi}RefPtEta`. They are filled
+  only in events with at least two gen jets;
 - the `unfoldingExtendedSmearedGenContract` TNamed: model, checksums, random streams,
   limitations.
 
-Pass 1 keeps gen eta and phi: it is not valid for the eta dimension until eta smearing is
-added (the always-written `hRecoInclusiveJetDeltaEtaRefPtEta` and
-`hRecoInclusiveJetDeltaPhiRefPtEta` hold the matched-jet residuals for that).
-
 Limitations:
 - no fake or underlying-event jets;
+- R, Delta eta and Delta phi are drawn independently;
+- the 30-50 GeV pT model is too narrow: about 4-5% at |eta| < 1.3;
+- cut 7 (|eta_CM| <= 3.0) is not validated for physics with the smeared-gen response: the angular
+  rows +2.6..+3.2 (Pb-going; the mirror rows for p-going) share one fitted parameter set because
+  too few pT cells are populated, so the forward-edge mean and width are wrong there;
+- the overweight-event veto tests only the full-simulation reco jets, not the pseudo-jets
+  (rare events; about +0.5% on the 40-50 GeV pT_ave row);
 - the model is fitted on the same MC;
 - the `w*k/20` errors are exact only in the native bins, because replicas are correlated.

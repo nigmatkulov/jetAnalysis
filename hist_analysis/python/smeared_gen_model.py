@@ -624,7 +624,7 @@ def response_closure(table, core, tails, r_edges, regions=TAIL_REGIONS, powers=(
 
 
 # --------------------------------------------------------------------------- output
-MODEL_VERSION = "smearedGenModel v2"
+MODEL_VERSION = "smearedGenModel v3"
 MODEL_DESCRIPTION = (
     "eff(pT,eta)=p0*exp(-(p1/pT)^p2), eta=detector (unflipped) eta, histograms hEffP0/P1/P2 vs eta, "
     "pT raised to the bin content of hEffPtMin when below it, eta clamped to the histogram range. "
@@ -634,7 +634,11 @@ MODEL_DESCRIPTION = (
     "Tails: t=(R-mu)/sigma, density exp(-t^2/2) for -aL<=t<=aR, power-law tails outside; "
     "aL,aR = a0+a1*x+a2*x^2 with x=ln(pT) clamped to the two bin contents of hTailLnPtRange, then clamped to [0.5,5]; "
     "histograms hTailNL/NR and hTailAL0..2, hTailAR0..2 vs eta region (eta clamped to [-2.6,2.6]). "
-    "R support [0,2]. pT is the gen (ref) jet pT; eta is the gen jet detector eta."
+    "R support [0,2]. pT is the gen (ref) jet pT; eta is the gen jet detector eta. "
+    "v3 adds Delta eta and Delta phi (smeared_gen_angular.py): same density in t=(Delta-mu)/sigma, "
+    "mu=d0+d1*x+d2*x^2+d3/pTc (hEtaMuD0..3, hPhiMuD0..3), sigma NSC (hEtaSigN/S/C, hPhiSigN/S/C), "
+    "pTc=min(clamp(pT, h*PtClamp), h*PtMax[eta]), tails hEtaTail*/hPhiTail* as for R, "
+    "support h*DeltaRange and |eta+Delta|<=hEtaJetEtaMax for eta."
 )
 
 
@@ -648,8 +652,12 @@ def _th1(name, title, edges, values):
     return hist
 
 
-def write_model(path, efficiency, core, tails, provenance: dict, closure_rows):
-    """Write all parameter histograms and provenance to ``path`` (a new ROOT file)."""
+def write_model(path, efficiency, core, tails, provenance: dict, closure_rows, angular=None):
+    """Write all parameter histograms and provenance to ``path`` (a new ROOT file).
+
+    ``angular`` maps "eta"/"phi" to dict(model=AngularModel, closure=rows) (v3); None writes no
+    angular keys (a file the producer rejects).
+    """
     import ROOT
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -682,6 +690,19 @@ def write_model(path, efficiency, core, tails, provenance: dict, closure_rows):
     for row in closure_rows:
         closure.Fill(row["region"][0], row["region"][1], row["pt"][0], row["pt"][1], row["out_mc"], row["out_model"],
                      row["out_gauss"], row["yield_model_n5"], row["yield_gauss_n5"], row["yield_model_n7"], row["yield_gauss_n7"])
+    if angular:
+        from hist_analysis.python import smeared_gen_angular as sga
+        for kind, entry in angular.items():
+            objects.extend(sga.histograms(entry["model"]))
+            nt = ROOT.TNtupleD(f"angularClosure_{kind}", f"{kind} residual closure (model vs MC, same estimators)",
+                               "etaLow:etaHigh:ptLow:ptHigh:nEff:muMC:muModel:sigmaMC:sigmaModel:"
+                               "f35MC:f35Model:f510MC:f510Model:f10MC:f10Model")
+            nt.SetDirectory(0)
+            for r in entry["closure"]:
+                nt.Fill(r["eta"][0], r["eta"][1], r["pt"][0], r["pt"][1], r["n_eff"], r["mu_mc"], r["mu_model"],
+                        r["sigma_mc"], r["sigma_model"], r["f35_mc"], r["f35_model"], r["f510_mc"], r["f510_model"],
+                        r["f10_mc"], r["f10_model"])
+            objects.append(nt)
     out = ROOT.TFile.Open(str(path), "RECREATE")
     if not out or out.IsZombie():
         raise OSError(f"Cannot create {path}")
@@ -732,9 +753,24 @@ def read_model(path):
     return efficiency, core, tails, provenance
 
 
+def read_angular(path):
+    """{"eta": AngularModel, "phi": AngularModel} from a v3 model file; {} for a v2 file."""
+    import ROOT
+    from hist_analysis.python import smeared_gen_angular as sga
+    handle = ROOT.TFile.Open(str(path))
+    if not handle or handle.IsZombie():
+        raise OSError(f"Cannot open {path}")
+    try:
+        models = {kind: sga.read(handle, kind) for kind in ("eta", "phi")}
+    finally:
+        handle.Close()
+    return {k: v for k, v in models.items() if v is not None}
+
+
 def derive_model(input_file, output_file, *, sample: str, git_revision: str = "unknown", pt_slices=MODEL_PT_SLICES):
     """Fit every component from one producer output file and write the model file."""
     import ROOT
+    from hist_analysis.python import smeared_gen_angular as sga
     handle = ROOT.TFile.Open(str(input_file))
     if not handle or handle.IsZombie():
         raise OSError(f"Cannot open {input_file}")
@@ -748,6 +784,13 @@ def derive_model(input_file, output_file, *, sample: str, git_revision: str = "u
         template = th_arrays(hists["hRecoInclusiveJetJESPtEta"])
         efficiency, eff_quality, _ = fit_efficiency_model(hists["hRefSelInclusiveJetPtEtaLabUnflipped"],
                                                           hists["hGenInclusiveJetPtEtaLabUnflipped"])
+        for key in sga.KEYS.values():
+            if not handle.Get(key):
+                raise KeyError(f"{input_file}: missing {key} (needs processForestSimple from 5331cb9 or later)")
+        angular = {}
+        for kind in ("eta", "phi"):
+            result = sga.derive(handle, kind)
+            angular[kind] = dict(result, closure=sga.closure(result["table"], result["model"]))
     finally:
         handle.Close()
     table = core_table(template, pt_slices=pt_slices)
@@ -762,10 +805,16 @@ def derive_model(input_file, output_file, *, sample: str, git_revision: str = "u
         "ptSlices": table["pt_slices"], "tailRegions": TAIL_REGIONS, "jesEtaEdges": list(JES_ETA_EDGES),
         "tailFitWindow": f"bins with more than {TAIL_FIT_MIN_FRACTION:g} of the slice's jets",
         "tailFitRelativeErrorFloor": TAIL_FIT_REL_FLOOR, "binAveragingSubsamples": N_SUB,
+        "angularInputs": f"{sga.KEYS['eta']}, {sga.KEYS['phi']} (pT weights from {sga.JES_KEY})",
+        "angularEtaEdges": list(sga.ANGULAR_ETA_EDGES), "angularTailRegions": sga.ANGULAR_TAIL_REGIONS,
+        "angularPtCells": sga.PT_CELLS, "angularCalibrationIterations": sga.N_CALIBRATION,
+        "angularCalibrationHistory": {k: v["calibration"] for k, v in angular.items()},
+        "angularTailFitMinFraction": sga.ANGULAR_TAIL_MIN_FRACTION,
     }
-    write_model(output_file, efficiency, core, tails, provenance, closure)
+    write_model(output_file, efficiency, core, tails, provenance, closure, angular=angular)
     return dict(efficiency=efficiency, efficiency_quality=eff_quality, table=table, core=core,
-                core_quality=core_quality, tails=tails, tail_diagnostics=tail_diagnostics, closure=closure)
+                core_quality=core_quality, tails=tails, tail_diagnostics=tail_diagnostics, closure=closure,
+                angular=angular)
 
 
 # --------------------------------------------------------------------------- command line
