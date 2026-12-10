@@ -45,7 +45,7 @@ def setup(stage):
     runtime.TH1.AddDirectory(False)
     load_roounfold(runtime, project_root=root)
     destination = Path(os.environ.get(
-        "DIJET_UNFOLDING_STUDY_OUTPUT", root / "hist_analysis/output/dijet_unfolding_study"
+        "DIJET_UNFOLDING_STUDY_OUTPUT", root / "hist_analysis/output/unfolding2D_tests/dijet_unfolding_study"
     )) / stage
     destination.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix="run_", dir=destination))

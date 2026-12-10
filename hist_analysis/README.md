@@ -954,7 +954,7 @@ analysis binning. It reads the `hUnfoldingExtended*` families of the direction-s
 - estimates the smeared-gen errors in merged reco cells by split-half on the 60/40 event split
   (kappa^2 = sum f(1-f)(A/f - B/(1-f))^2 / sum Sumw2, with the nominal response and gen-only merges as controls).
 Configuration: `DIRECTIONS`, `ANALYSIS_INTERVALS`, `THRESHOLDS`, `MIN_CELL_NEFF`, `REPRESENTATIVE_INTERVALS`, `INPUT_OVERRIDES`,
-`SAVE_PNG` (default `True`). Outputs: `output/response_binning/<date>/` with PDF+PNG figures,
+`SAVE_PNG` (default `True`). Outputs: `output/unfolding2D_tests/response_binning/<date>/` with PDF+PNG figures,
 `step04_response_binning.json` (analysis and rule edges, mask, metrics, provenance) and a ROOT archive.
 
 Use `notebooks/05_unfold2D_mc_closure.ipynb` (Step 05) for the MC closure of the 2D unfolding on the Step 04
@@ -969,8 +969,19 @@ layout (`python/mc_closure.py`, plots in `python/mc_closure_plots.py`):
 - tests T1-T8 (technical and split closure, smeared-gen response, noise-free stress tests, reco 45-50 GeV refold,
   paired replica-toy pulls and coverage, regularisation scan, bottom line), prior variations and limiting cases.
 Configuration: `DIRECTIONS`, `ANALYSIS_INTERVALS`, `CONFIG` (`k_max`, `n_replicas`, `n_toys`, seeds), the acceptance
-thresholds, `INPUT_OVERRIDES`, `SAVE_PNG`. Outputs: `output/mc_closure/<date>/` (PDF+PNG, `step05_mc_closure.json`,
+thresholds, `INPUT_OVERRIDES`, `SAVE_PNG`. Outputs: `output/unfolding2D_tests/mc_closure/<date>/` (PDF+PNG, `step05_mc_closure.json`,
 ROOT archive with unflattened 2D histograms and the covariance).
+
+**Unfolding test outputs (`output/unfolding2D_tests/`, since 2026-12-10).** One subdirectory per test:
+`technical_closure/<date>/` (`05_unfold2D_technical_closure.ipynb`), `physical_closure/<date>/`
+(`05_unfold2D_closure_step2.ipynb`), `split_sample_closure/<date>/` (`05_unfold2D_closure_split.ipynb`),
+`regularization_per_orientation/<date>/` (`05_unfold2D_closure_step3.ipynb`), `regularization_joint/<date>/`
+(`05_unfold2D_closure_step3_joint.ipynb`), `fiducial_response/<date>/` (`05_unfold2D_fiducial_response.ipynb`: purity, RooUnfoldBayes on the matched fiducial response, efficiency), `closure_gallery/<date>/` (`05_unfold2D_closure_gallery.ipynb`: reco, forward-folded, unfolded and gen for B_CR, B_G4 and fiducial at every closure step, response matrices; figures in the style of `02_mc_data_vz_reweighting.ipynb`), `extended_vs_fiducial/<date>/` (`05_unfold2D_extended_vs_fiducial.ipynb`: data unfolded with both responses; extended engine chosen with `UNFOLD_ENGINE`, `python/unfold_engine.py`), and the earlier `mc_closure/`, `response_binning/`, `validation/`,
+`dijet_unfolding_study/`, `unfolding_audit_2026-11-11/` and `correction_study_2026-11-11/` (one-off study,
+`review/UNFOLDING_CORRECTION_STUDY_2026-11-11.md`). `MANIFEST.md` there lists the old and new paths. The
+outputs of `05_unfold2D_basics`, `05_unfold2D_regularization`, `05_unfold2D_regularization_tutorial`,
+`05_unfold2D_data`, `05_unfold2D_studied_to_controlled` and `05_unfold2D_gen_and_prior` stay in their own
+directories.
 
 Use `notebooks/05_unfold2D_basics.ipynb` to construct a flattened dijet
 `pTave`-eta response and run a Bayesian RooUnfold closure test for the configured
@@ -1757,6 +1768,44 @@ need explicit treatment and independent closure/prior/guard tests.
 versus Reco, not reco-conditioned Ref versus Reco. Existing four-dimensional
 unfolding notebooks do not consume this new five-dimensional response.
 
+
+### Extended response with reco control regions
+
+`hUnfoldingRegion*` (MC) repeats the extended response for the same event, weight,
+pair (global leading two jets), measured momenta and controlled/studied routing,
+and classifies the pair at gen and reco level with
+`analysis_contract::dijetRegion` (`AnalysisContract.h`). All regions require both
+jets within |eta_CM| <= cut and |dphi| >= 2pi/3:
+
+| Region | Leading pT (GeV) | Subleading pT (GeV) |
+|---|---|---|
+| 0 | none of the regions | |
+| 1 | >= 50 | >= 40 (signal region, identical to `passesDijetSelection`) |
+| 2 | >= 50 | 35-40 |
+| 3 | >= 50 | 30-35 |
+| 4 | 40-50 | >= 35 |
+| 5 | 40-50 | 30-35 |
+
+The 30-35 GeV slices are separate because the per-sample JES/JER
+parametrisation is clamped below 30.5 GeV.
+
+| Key base | Type / axes |
+|---|---|
+| `hUnfoldingRegionResponse` | THnSparseD: gen pTave, gen etaCM, gen region (0..5), reco pTave, reco etaCM, reco region (1..5) |
+| `hUnfoldingRegionTruth` | THnSparseD: gen pTave, gen etaCM, gen region; every event with two gen jets |
+| `hUnfoldingRegionMiss` | same truth axes; reco region 0 or fewer than two reco jets |
+| `hUnfoldingRegionMeasured` | TH3D: reco pTave, reco etaCM, reco region (1..5) |
+| `hUnfoldingRegionFake` | same reco axes; events without two gen jets |
+
+Suffixes as for the extended family (`""`, `JerDefExtra`, `ControlledSample`,
+`StudiedSample`), 160 histograms in all, plus the `unfoldingRegionContract`
+TNamed. There is no smeared-gen counterpart. Identities: truth = response gen
+marginal + miss; measured = response reco marginal + fake; the reco-region-1
+slice equals `hUnfoldingExtendedResponse`, with gen region 1 = category 2 and
+gen regions 0, 2-5 = category 1. Data output adds `hRecoDijetPtEtaCMRegion`
+(TH3D: reco pTave, etaCM, region 1..5, |eta_CM| <= 1.9, JEC-corrected momenta);
+its region 1 equals `hRecoDijetPtEtaCM`.
+
 ### Statistical errors on final systematic-source distributions
 
 JER, JEU, pileup, and pointing-resolution notebooks expose
@@ -2172,7 +2221,7 @@ the same way. The response takes the full spectrum as input. The F/B ratios
 and ratios of F/B ratios are derived afterward, with their correlations
 propagated from the underlying spectra.
 
-The notebooks write fresh run directories under `output/dijet_unfolding_study/`.
+The notebooks write fresh run directories under `output/unfolding2D_tests/dijet_unfolding_study/`.
 They provide ROOT and JSON diagnostics for both responses, ROOT covariance
 and spectra for closure, and paired toy studies. Toy coverage and the
 bottom-line benchmark are conditional on fixed response and stitching scales.
@@ -2251,7 +2300,7 @@ iteration one is a boundary result for the tested family. A response subset
 is a training-sensitivity check, not a response uncertainty model.
 
 Each execution creates a fresh run subdirectory under
-`hist_analysis/output/dijet_unfolding_study/`. Inspect `summary.json`,
+`hist_analysis/output/unfolding2D_tests/dijet_unfolding_study/`. Inspect `summary.json`,
 `migration.npz`, `toys.npz`, ROOT files and the `mplhep/` figures there.
 Every toy trajectory and F/B ensemble is saved. Read the saved NPZ arrays
 to revisit the results without repeating the scan. Set `RESPONSE_CACHE`

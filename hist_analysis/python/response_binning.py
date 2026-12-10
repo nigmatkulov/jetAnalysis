@@ -44,9 +44,10 @@ SUFFIXES = {
     ("nominal", "studied"): "StudiedSample",
     ("smeared_gen", "full"): "SmearedGen", ("smeared_gen", "controlled"): "SmearedGenControlledSample",
     ("smeared_gen", "studied"): "SmearedGenStudiedSample",
-    # Eta-dependent-resolution companion of the standard family (no split); a check only when the
-    # production has useEtaDependentJER=false.
-    ("jer_def_extra", "full"): "JerDefExtra",
+    # Eta-dependent-resolution companion of the standard family. The 60/40 split copies exist only in productions
+    # from 2026-12-10 on (same per-event flag as the nominal split, processForestSimple.C).
+    ("jer_def_extra", "full"): "JerDefExtra", ("jer_def_extra", "controlled"): "JerDefExtraControlledSample",
+    ("jer_def_extra", "studied"): "JerDefExtraStudiedSample",
 }
 OBJECTS = ("Response", "Truth", "MatchedTruth", "Miss", "Measured", "MatchedMeasured", "Fake")
 PAIR_KEYS = ("hRecoDijetPtEtaCMMatchedGenSelected", "hRecoDijetPtEtaCMMatchedGenFound",
@@ -864,6 +865,10 @@ class ExtendedLayout:
 
 def extended_flatten(fam: Family, pt_edges, *, low_reco=(40.0, 50.0), low_truth_fiducial=(40.0, 50.0),
                      low_truth_edges=(30.0, 40.0, 50.0), window=FIDUCIAL_ETA) -> ExtendedLayout:
+    if float(pt_edges[0]) < max(low_reco[1], low_truth_fiducial[1]):
+        raise ValueError(f"Reported pT edges start at {pt_edges[0]:g} GeV, inside the low reco/truth block "
+                         f"({low_reco[0]:g}-{low_reco[1]:g} GeV); the first reported interval must start at or above "
+                         f"{max(low_reco[1], low_truth_fiducial[1]):g} GeV")
     r = fam.response
     pe = r.edges[0]
     eta_bins = fiducial_eta_bins(r.edges[1], window)
@@ -991,8 +996,12 @@ class FreeKernel:
     singular_values: np.ndarray
 
 
-def free_kernel(lay: ExtendedLayout, keep: np.ndarray, *, low_label_prefix: str = "gen 40-50") -> FreeKernel:
-    """Free columns: kept reported cells + one eta-integrated fiducial low column (user decision).
+def free_kernel(lay: ExtendedLayout, keep: np.ndarray, *, low_label_prefix: str = "gen 40-50",
+                low_eta_binned: bool = False) -> FreeKernel:
+    """Free columns: kept reported cells + the fiducial low (gen 40-50, i.e. pTave 45-50) truth.
+
+    ``low_eta_binned=False`` (Step 04 decision): one eta-integrated low column, its eta shape fixed to MC.
+    ``low_eta_binned=True`` (trial, 2026-12-02): one free low column per fiducial eta bin, in eta order.
 
     Fixed columns (MC templates): masked reported cells, out-of-selection columns, gen >= last edge, flow.
     Rows: the low reco block and the kept reported reco cells.
@@ -1004,7 +1013,13 @@ def free_kernel(lay: ExtendedLayout, keep: np.ndarray, *, low_label_prefix: str 
     rows = np.concatenate([np.arange(n), n + kept])
     k_rep = np.divide(mig[np.ix_(rows, kept)], t[kept][None, :], out=np.zeros((len(rows), len(kept))),
                       where=t[kept][None, :] > 0)
-    k_low = mig[np.ix_(rows, low)].sum(1) / t[low].sum()
+    if low_eta_binned:
+        k_low = np.divide(mig[np.ix_(rows, low)], t[low][None, :], out=np.zeros((len(rows), len(low))),
+                          where=t[low][None, :] > 0)
+        low_labels = [lay.column_labels[j] for j in low]
+    else:
+        k_low = (mig[np.ix_(rows, low)].sum(1) / t[low].sum())[:, None]
+        low_labels = [f"{low_label_prefix} (eta integrated)"]
     kernel = np.column_stack([k_rep, k_low])
     free = set(kept.tolist()) | set(low)
     fixed = [j for j in range(mig.shape[1]) if j not in free]
@@ -1012,5 +1027,5 @@ def free_kernel(lay: ExtendedLayout, keep: np.ndarray, *, low_label_prefix: str 
     support = kernel.sum(1) > 0
     s = np.linalg.svd(kernel[support], compute_uv=False)
     return FreeKernel(kernel, background, rows,
-                      [lay.column_labels[j] for j in kept] + [f"{low_label_prefix} (eta integrated)"],
+                      [lay.column_labels[j] for j in kept] + low_labels,
                       [lay.column_labels[j] for j in fixed], float(s[0] / s[-1]), s)

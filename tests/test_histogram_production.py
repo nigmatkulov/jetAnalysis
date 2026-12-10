@@ -287,10 +287,16 @@ class HistogramProductionTest(unittest.TestCase):
             'MinimumBias': [(50, 100)], 'Jet60': [], 'Jet80': [(100, 180)],
             'Jet100': [(180, 300), (300, 500), (500, 1000)],
         })
-        self.assertEqual(trigger_single_jet_bins(nominal, 'test'), {
-            'MinimumBias': [(50, 80)], 'Jet60': [], 'Jet80': [],
-            'Jet100': [(180, 200), (400, 500)],
-        })
+        from hist_analysis.config.histograms import TEST_SINGLE_JET_PT_BINS, single_jet_test_trigger
+        # Lower-bound rule: pT < 80 MB, 80-100 Jet60, 100-120 Jet80, >= 120 Jet100.
+        for interval, trigger in (((30, 50), 'MinimumBias'), ((50, 80), 'MinimumBias'), ((79, 200), 'MinimumBias'),
+                                  ((80, 120), 'Jet60'), ((99, 140), 'Jet60'), ((100, 120), 'Jet80'),
+                                  ((119, 130), 'Jet80'), ((120, 160), 'Jet100'), ((400, 500), 'Jet100')):
+            self.assertEqual(single_jet_test_trigger(interval), trigger)
+        test_bins = trigger_single_jet_bins(nominal, 'test')
+        self.assertEqual(sorted(i for bins in test_bins.values() for i in bins), sorted(TEST_SINGLE_JET_PT_BINS))
+        for trigger, intervals in test_bins.items():
+            self.assertTrue(all(single_jet_test_trigger(i) == trigger for i in intervals))
         with self.assertRaises(ValueError): trigger_dijet_bins(nominal, 'typo')
 
     def test_invalid_filename_separator_is_rejected(self):

@@ -921,6 +921,18 @@ struct ExtendedUnfoldingHistograms {
     std::unique_ptr<TH2D> fake[nEtaCuts];
 };
 
+// Extended response with reco control regions (analysis_contract::dijetRegion).
+// Same event, weight, pair (global leading two jets) and measured momenta as
+// ExtendedUnfoldingHistograms. Gen region 0..5 (0 = none, 1 = fiducial) on the
+// truth side; reco region 1..5 on the measured side (0 = not measured).
+struct RegionUnfoldingHistograms {
+    std::unique_ptr<THnSparseD> response[nEtaCuts];  // genPt, genEta, genRegion, recoPt, recoEta, recoRegion
+    std::unique_ptr<THnSparseD> truth[nEtaCuts];     // genPt, genEta, genRegion (every event with two gen jets)
+    std::unique_ptr<THnSparseD> miss[nEtaCuts];      // two gen jets, reco region 0
+    std::unique_ptr<TH3D> measured[nEtaCuts];        // recoPt, recoEta, recoRegion
+    std::unique_ptr<TH3D> fake[nEtaCuts];            // reco region >= 1 without two gen jets
+};
+
 struct Histograms {
     //
     // Event level histograms
@@ -998,8 +1010,18 @@ struct Histograms {
 
     ExtendedUnfoldingHistograms unfoldingExtended;
     ExtendedUnfoldingHistograms unfoldingExtendedJerDefExtra;
+    // 60/40 split copies of the JerDefExtra family (same per-event flag as the nominal split)
+    ExtendedUnfoldingHistograms unfoldingExtendedJerDefExtraControlled;
+    ExtendedUnfoldingHistograms unfoldingExtendedJerDefExtraStudied;
     ExtendedUnfoldingHistograms unfoldingExtendedControlled;
     ExtendedUnfoldingHistograms unfoldingExtendedStudied;
+    // Reco control-region response (MC); the smeared-gen family has no region counterpart
+    RegionUnfoldingHistograms unfoldingRegion;
+    RegionUnfoldingHistograms unfoldingRegionJerDefExtra;
+    RegionUnfoldingHistograms unfoldingRegionJerDefExtraControlled;
+    RegionUnfoldingHistograms unfoldingRegionJerDefExtraStudied;
+    RegionUnfoldingHistograms unfoldingRegionControlled;
+    RegionUnfoldingHistograms unfoldingRegionStudied;
     // Smeared-gen response (booked and written only when a smeared-gen model is loaded)
     ExtendedUnfoldingHistograms unfoldingExtendedSmearedGen;
     ExtendedUnfoldingHistograms unfoldingExtendedSmearedGenControlled;
@@ -1079,6 +1101,8 @@ struct Histograms {
     std::unique_ptr<TH2D> hRecoDijetPtEtaLabUnflipped;
     std::unique_ptr<TH2D> hRecoDijetPtEtaLab;
     std::unique_ptr<TH2D> hRecoDijetPtEtaCM;
+    // Data only: reco pT_ave, eta_CM, control region 1..5 (|eta_CM| <= 1.9), JEC-corrected momenta
+    std::unique_ptr<TH3D> hRecoDijetPtEtaCMRegion;
     std::unique_ptr<TH2D> hRecoDijetPtEtaCMRunArr[nDiagnosticRunHistograms];
     std::unique_ptr<TH2D> hRecoDijetPtEtaLabArr[nEtaCuts];
     std::unique_ptr<TH2D> hRecoDijetPtEtaCMArr[nEtaCuts];
@@ -1904,6 +1928,52 @@ void createHistograms(Histograms &hs, const bool &isMc = false) {
             createExtended(hs.unfoldingExtendedJerDefExtra, "JerDefExtra");
             createExtended(hs.unfoldingExtendedControlled, "ControlledSample");
             createExtended(hs.unfoldingExtendedStudied, "StudiedSample");
+            createExtended(hs.unfoldingExtendedJerDefExtraControlled, "JerDefExtraControlledSample");
+            createExtended(hs.unfoldingExtendedJerDefExtraStudied, "JerDefExtraStudiedSample");
+
+            // Control-region family: region axes are integer-centred (gen 0..5, reco 1..5).
+            auto createRegion = [&](RegionUnfoldingHistograms &region, const char *suffix) {
+                const int nGenRegions = analysis_contract::kNDijetRegions + 1;
+                const int nRecoRegions = analysis_contract::kNDijetRegions;
+                const int bins6[6] = {nDijetPtBins, nDijetEtaBins, nGenRegions, nDijetPtBins, nDijetEtaBins, nRecoRegions};
+                const double low6[6] = {dijetPtBins[0], dijetEtaBins[0], -.5, dijetPtBins[0], dijetEtaBins[0], .5};
+                const double high6[6] = {dijetPtBins[1], dijetEtaBins[1], nGenRegions - .5,
+                                          dijetPtBins[1], dijetEtaBins[1], nRecoRegions + .5};
+                const int bins3[3] = {nDijetPtBins, nDijetEtaBins, nGenRegions};
+                const double low3[3] = {dijetPtBins[0], dijetEtaBins[0], -.5};
+                const double high3[3] = {dijetPtBins[1], dijetEtaBins[1], nGenRegions - .5};
+                region.response[iCut] = std::make_unique<THnSparseD>(
+                    Form("hUnfoldingRegionResponse%s_%d", suffix, iCut),
+                    "Same-event leading-pair response with control regions;Gen p_{T}^{ave} (GeV);Gen #eta_{CM};Gen region;Reco p_{T}^{ave} (GeV);Reco #eta_{CM};Reco region",
+                    6, bins6, low6, high6);
+                region.response[iCut]->Sumw2();
+                region.truth[iCut] = std::make_unique<THnSparseD>(
+                    Form("hUnfoldingRegionTruth%s_%d", suffix, iCut),
+                    "Region Truth;Gen p_{T}^{ave} (GeV);Gen #eta_{CM};Gen region", 3, bins3, low3, high3);
+                region.truth[iCut]->Sumw2();
+                region.miss[iCut] = std::make_unique<THnSparseD>(
+                    Form("hUnfoldingRegionMiss%s_%d", suffix, iCut),
+                    "Region Miss;Gen p_{T}^{ave} (GeV);Gen #eta_{CM};Gen region", 3, bins3, low3, high3);
+                region.miss[iCut]->Sumw2();
+                region.measured[iCut] = std::make_unique<TH3D>(
+                    Form("hUnfoldingRegionMeasured%s_%d", suffix, iCut),
+                    "Region Measured;Reco p_{T}^{ave} (GeV);Reco #eta_{CM};Reco region",
+                    nDijetPtBins, dijetPtBins[0], dijetPtBins[1], nDijetEtaBins, dijetEtaBins[0], dijetEtaBins[1],
+                    nRecoRegions, .5, nRecoRegions + .5);
+                region.measured[iCut]->Sumw2();
+                region.fake[iCut] = std::make_unique<TH3D>(
+                    Form("hUnfoldingRegionFake%s_%d", suffix, iCut),
+                    "Region Fake;Reco p_{T}^{ave} (GeV);Reco #eta_{CM};Reco region",
+                    nDijetPtBins, dijetPtBins[0], dijetPtBins[1], nDijetEtaBins, dijetEtaBins[0], dijetEtaBins[1],
+                    nRecoRegions, .5, nRecoRegions + .5);
+                region.fake[iCut]->Sumw2();
+            };
+            createRegion(hs.unfoldingRegion, "");
+            createRegion(hs.unfoldingRegionJerDefExtra, "JerDefExtra");
+            createRegion(hs.unfoldingRegionControlled, "ControlledSample");
+            createRegion(hs.unfoldingRegionStudied, "StudiedSample");
+            createRegion(hs.unfoldingRegionJerDefExtraControlled, "JerDefExtraControlledSample");
+            createRegion(hs.unfoldingRegionJerDefExtraStudied, "JerDefExtraStudiedSample");
             if (gSmearedGenModel) {
                 createExtended(hs.unfoldingExtendedSmearedGen, "SmearedGen");
                 createExtended(hs.unfoldingExtendedSmearedGenControlled, "SmearedGenControlledSample");
@@ -2412,6 +2482,13 @@ void createHistograms(Histograms &hs, const bool &isMc = false) {
             nJetEtaBins, jetEtaBins[0], jetEtaBins[1]);
     hs.hRecoInclusiveJetRawPtEtaLabUnflipped->Sumw2();
 
+    hs.hRecoDijetPtEtaCMRegion = std::make_unique<TH3D>(
+        "hRecoDijetPtEtaCMRegion",
+        "Reco dijet #eta_{CM} vs p_{T}^{ave} vs control region (data, |#eta_{CM}^{jet}|<1.9);p_{T}^{ave} (GeV);#eta_{CM}^{dijet};Reco region",
+        nDijetPtBins, dijetPtBins[0], dijetPtBins[1],
+        nDijetEtaBins, dijetEtaBins[0], dijetEtaBins[1],
+        analysis_contract::kNDijetRegions, .5, analysis_contract::kNDijetRegions + .5);
+    hs.hRecoDijetPtEtaCMRegion->Sumw2();
     hs.hRecoDijetPtEtaCMRunArr[nDiagnosticRuns] = std::make_unique<TH2D>(
         "hRecoDijetPtEtaCMRunIntegrated",
         "Reco dijet #eta_{CM} vs p_{T}^{ave}, all runs (|#eta_{CM}^{jet}|<1.9);p_{T}^{ave} (GeV);#eta_{CM}^{dijet}",
@@ -3396,7 +3473,10 @@ void prepareUnfolding(const bool isPp, const bool &isPbGoing, const bool &isMc, 
                       UnfoldingPairHistograms *studiedPairHistograms = nullptr,
                       ExtendedUnfoldingHistograms *extendedHistograms = nullptr,
                       ExtendedUnfoldingHistograms *controlledExtendedHistograms = nullptr,
-                      ExtendedUnfoldingHistograms *studiedExtendedHistograms = nullptr) {
+                      ExtendedUnfoldingHistograms *studiedExtendedHistograms = nullptr,
+                      RegionUnfoldingHistograms *regionHistograms = nullptr,
+                      RegionUnfoldingHistograms *controlledRegionHistograms = nullptr,
+                      RegionUnfoldingHistograms *studiedRegionHistograms = nullptr) {
 
     if (!isMc) return; // Only prepare unfolding for MC
     
@@ -3606,6 +3686,37 @@ void prepareUnfolding(const bool isPp, const bool &isPbGoing, const bool &isMc, 
         };
         fillExtended(extendedHistograms);
         fillExtended(isFillControlledSample ? controlledExtendedHistograms : studiedExtendedHistograms);
+
+        // Control-region family: the same pair and momenta as fillExtended, classified by
+        // analysis_contract::dijetRegion at gen and reco level. Gen region 1 == genPairPass and
+        // reco region 1 == recoPairPass, so its (genRegion, recoRegion = 1) slice reproduces the
+        // extended response (category 2 = gen region 1, category 1 = gen regions 0, 2-5).
+        const int genRegion = has2genJets ? analysis_contract::dijetRegion(
+            genLeadingJetPt, genSubleadingJetPt, genLeadingJetEtaCM, genSubleadingJetEtaCM,
+            genDijetDeltaPhi, etaCuts[iCut]) : 0;
+        const int recoRegion = has2recoJets ? analysis_contract::dijetRegion(
+            recoLeadingJetPt, recoSubleadingJetPt, recoLeadingJetEtaCM, recoSubleadingJetEtaCM,
+            recoDijetDeltaPhi, etaCuts[iCut]) : 0;
+        auto fillRegion = [&](RegionUnfoldingHistograms *region) {
+            if (!region) return;
+            const double truthPoint[3] = {genDijetPtAve, genDijetEtaCM, static_cast<double>(genRegion)};
+            if (has2genJets) {
+                region->truth[iCut]->Fill(truthPoint, weight);
+                if (recoRegion > 0) {
+                    const double responsePoint[6] = {genDijetPtAve, genDijetEtaCM, static_cast<double>(genRegion),
+                        recoDijetPtAve, recoDijetEtaCM, static_cast<double>(recoRegion)};
+                    region->response[iCut]->Fill(responsePoint, weight);
+                } else {
+                    region->miss[iCut]->Fill(truthPoint, weight);
+                }
+            }
+            if (recoRegion > 0) {
+                region->measured[iCut]->Fill(recoDijetPtAve, recoDijetEtaCM, recoRegion, weight);
+                if (!has2genJets) region->fake[iCut]->Fill(recoDijetPtAve, recoDijetEtaCM, recoRegion, weight);
+            }
+        };
+        fillRegion(regionHistograms);
+        fillRegion(isFillControlledSample ? controlledRegionHistograms : studiedRegionHistograms);
 
         // Check if both gen and reco dijets pass selection
         const bool bothPairsPass = genPairPass && recoPairPass;
@@ -3891,7 +4002,8 @@ void processRecoDijets(const bool isPp, const bool &isPbGoing, const bool &isMc,
                              hs.hGenDijetPtEtaCMMissStudiedSampleArr,
                              hs.hRecoDijetPtEtaCMFakeStudiedSampleArr, -1,
                              &hs.unfoldingPairs, &hs.unfoldingPairsControlled, &hs.unfoldingPairsStudied,
-                             &hs.unfoldingExtended, &hs.unfoldingExtendedControlled, &hs.unfoldingExtendedStudied);
+                             &hs.unfoldingExtended, &hs.unfoldingExtendedControlled, &hs.unfoldingExtendedStudied,
+                             &hs.unfoldingRegion, &hs.unfoldingRegionControlled, &hs.unfoldingRegionStudied);
             prepareUnfolding(isPp, isPbGoing, isMc, eventWeight, genJets, recoJets,
                              hs.hGenDijetPtEtaCMVsRecoJerDefExtraPtEtaCMArr,
                              hs.hGenDijetPtEtaCMMissJerDefExtraArr,
@@ -3899,7 +4011,10 @@ void processRecoDijets(const bool isPp, const bool &isPbGoing, const bool &isMc,
                              hs.hUnfoldingPairClassificationJerDefExtraArr,
                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, -1,
                              &hs.unfoldingPairsJerDefExtra, nullptr, nullptr,
-                             &hs.unfoldingExtendedJerDefExtra);
+                             &hs.unfoldingExtendedJerDefExtra, &hs.unfoldingExtendedJerDefExtraControlled,
+                             &hs.unfoldingExtendedJerDefExtraStudied,
+                             &hs.unfoldingRegionJerDefExtra, &hs.unfoldingRegionJerDefExtraControlled,
+                             &hs.unfoldingRegionJerDefExtraStudied);
         }
         return;
     }
@@ -3908,6 +4023,20 @@ void processRecoDijets(const bool isPp, const bool &isPbGoing, const bool &isMc,
 
     const auto& leadingJet = recoJets[0];
     const auto& subleadingJet = recoJets[1];
+    // Data only: same JEC-corrected pair as hRecoDijetPtEtaCM, classified into the
+    // control regions (region 1 reproduces the hRecoDijetPtEtaCM selection). MC uses
+    // the smeared momenta of hUnfoldingRegionMeasured instead, so it is not filled here.
+    if (!isMc) {
+        const float leadEtaCM = etaCM(leadingJet.recoEta, analysis_contract::kNominalEtaShift, isPbGoing, isMc, isPp);
+        const float subleadEtaCM = etaCM(subleadingJet.recoEta, analysis_contract::kNominalEtaShift, isPbGoing, isMc, isPp);
+        const int region = analysis_contract::dijetRegion(
+            leadingJet.recoPt, subleadingJet.recoPt, leadEtaCM, subleadEtaCM,
+            deltaPhi(leadingJet.recoPhi, subleadingJet.recoPhi), analysis_contract::kNominalJetEtaMax);
+        if (region > 0) {
+            hs.hRecoDijetPtEtaCMRegion->Fill(0.5f * (leadingJet.recoPt + subleadingJet.recoPt),
+                                             0.5f * (leadEtaCM + subleadEtaCM), region, weight);
+        }
+    }
     if (leadingJet.recoPt >= 50.f && subleadingJet.recoPt >= 40.f) {
         float dphi = deltaPhi(leadingJet.recoPhi, subleadingJet.recoPhi);
         if (std::abs(dphi) >= TMath::TwoPi() / 3.) {
@@ -4233,7 +4362,8 @@ void processRecoDijets(const bool isPp, const bool &isPbGoing, const bool &isMc,
                                          hs.hGenDijetPtEtaCMMissStudiedSampleArr,
                                          hs.hRecoDijetPtEtaCMFakeStudiedSampleArr, iScale,
                                          &hs.unfoldingPairs, &hs.unfoldingPairsControlled, &hs.unfoldingPairsStudied,
-                                         &hs.unfoldingExtended, &hs.unfoldingExtendedControlled, &hs.unfoldingExtendedStudied);
+                                         &hs.unfoldingExtended, &hs.unfoldingExtendedControlled, &hs.unfoldingExtendedStudied,
+                             &hs.unfoldingRegion, &hs.unfoldingRegionControlled, &hs.unfoldingRegionStudied);
                     }
                 }
                 else if (iScale == 5) { // JER up
@@ -4258,7 +4388,10 @@ void processRecoDijets(const bool isPp, const bool &isPbGoing, const bool &isMc,
                                          hs.hUnfoldingPairClassificationJerDefExtraArr,
                                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, iScale,
                                          &hs.unfoldingPairsJerDefExtra, nullptr, nullptr,
-                                         &hs.unfoldingExtendedJerDefExtra);
+                                         &hs.unfoldingExtendedJerDefExtra, &hs.unfoldingExtendedJerDefExtraControlled,
+                             &hs.unfoldingExtendedJerDefExtraStudied,
+                             &hs.unfoldingRegionJerDefExtra, &hs.unfoldingRegionJerDefExtraControlled,
+                             &hs.unfoldingRegionJerDefExtraStudied);
                     }
                 }
                 else if (iScale == 8) { // JER up with eta-dependent scaling
@@ -4401,6 +4534,14 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
                "truth category 1=outside fiducial,2=fiducial; "
                "response axes=genPt,genEta,recoPt,recoEta,truthCategory; "
                "truth/miss axes=genPt,genEta,truthCategory; preserve coordinate flow bins"));
+        writeChecked(TNamed("unfoldingRegionContract",
+               "v1: extended response with control regions; same pair, weight, momenta and controlled/studied "
+               "routing as unfoldingExtended; region (analysis_contract::dijetRegion, same |eta_CM| and dphi as "
+               "the signal region): 0 none, 1 signal (lead>=50,sub>=40), 2 lead>=50 & 35<=sub<40, "
+               "3 lead>=50 & 30<=sub<35, 4 40<=lead<50 & sub>=35, 5 40<=lead<50 & 30<=sub<35; "
+               "response axes=genPt,genEta,genRegion(0..5),recoPt,recoEta,recoRegion(1..5); "
+               "truth/miss axes=genPt,genEta,genRegion; measured/fake=recoPt,recoEta,recoRegion; "
+               "no smeared-gen counterpart"));
         writeChecked(TNamed("jerSmearingMode", jerModeName));
         writeChecked(TNamed("useEtaDependentJER", useEtaDependentJER ? "true" : "false"));
         if (gSmearedGenModel) {
@@ -4480,7 +4621,9 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
             writeChecked(*hs.hGenDijetDefNinetyPtEtaCMArr[iCut]);
 
             for (auto *extended : {&hs.unfoldingExtended, &hs.unfoldingExtendedJerDefExtra,
-                                   &hs.unfoldingExtendedControlled, &hs.unfoldingExtendedStudied}) {
+                                   &hs.unfoldingExtendedControlled, &hs.unfoldingExtendedStudied,
+                                   &hs.unfoldingExtendedJerDefExtraControlled,
+                                   &hs.unfoldingExtendedJerDefExtraStudied}) {
                 writeChecked(*extended->response[iCut]);
                 writeChecked(*extended->truth[iCut]);
                 writeChecked(*extended->matchedTruth[iCut]);
@@ -4488,6 +4631,17 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
                 writeChecked(*extended->measured[iCut]);
                 writeChecked(*extended->matchedMeasured[iCut]);
                 writeChecked(*extended->fake[iCut]);
+            }
+
+            for (auto *region : {&hs.unfoldingRegion, &hs.unfoldingRegionJerDefExtra,
+                                 &hs.unfoldingRegionControlled, &hs.unfoldingRegionStudied,
+                                 &hs.unfoldingRegionJerDefExtraControlled,
+                                 &hs.unfoldingRegionJerDefExtraStudied}) {
+                writeChecked(*region->response[iCut]);
+                writeChecked(*region->truth[iCut]);
+                writeChecked(*region->miss[iCut]);
+                writeChecked(*region->measured[iCut]);
+                writeChecked(*region->fake[iCut]);
             }
 
             if (gSmearedGenModel) {
@@ -4642,6 +4796,7 @@ void writeOutput(TString &oFileName, Histograms &hs, const bool &isMc,
     writeChecked(*hs.hRecoDijetPtEtaLabUnflipped);
     writeChecked(*hs.hRecoDijetPtEtaLab);
     writeChecked(*hs.hRecoDijetPtEtaCM);
+    if (!isMc) writeChecked(*hs.hRecoDijetPtEtaCMRegion);
     writeChecked(*hs.hRecoInclusiveJetRawPtEtaLabUnflipped);
     if (!isMc) {
         for (int iRun{0}; iRun < nDiagnosticRunHistograms; ++iRun) {

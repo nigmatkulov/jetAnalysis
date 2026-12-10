@@ -27,6 +27,11 @@ import numpy as np
 
 from hist_analysis.python import response_binning as RB
 
+# Low (gen 40-50 GeV, i.e. pTave 45-50) truth: False = one eta-integrated free column (Step 04 decision);
+# True = one free column per eta bin (trial requested 2026-12-02). Read by build_model when its argument is None,
+# so replicas, stress scenarios and scans built inside this module follow the notebook's choice.
+LOW_ETA_BINNED = False
+
 SPLIT_FRACTION = RB.SPLIT_FRACTION
 DESIGN_EXPOSURE = (1.0 - SPLIT_FRACTION) / SPLIT_FRACTION     # controlled -> studied
 TRIGGER_STREAMS = (("MinimumBias", 0.0, 80.0), ("Jet60", 80.0, 100.0), ("Jet80", 100.0, 120.0),
@@ -60,24 +65,37 @@ class Model:
     migration_sumw2: np.ndarray   # rows x free columns (C for the same-event comparison)
     rows: np.ndarray
     n_eta: int
-    n_reported_free: int          # free columns that are reported cells (the last free column is gen 40-50)
+    n_reported_free: int          # free columns that are reported cells (the low gen 40-50 columns follow)
     kept: np.ndarray              # reported cell indices of the free columns
     layout: RB.ExtendedLayout = field(repr=False, default=None)
+    n_low_free: int = 1           # low gen 40-50 free columns: 1 (eta integrated) or n_eta (eta binned)
 
 
-def build_model(fam: RB.Family, edges, keep) -> Model:
+def build_model(fam: RB.Family, edges, keep, low_eta_binned: bool | None = None) -> Model:
+    eta_binned = LOW_ETA_BINNED if low_eta_binned is None else bool(low_eta_binned)
     lay = RB.extended_flatten(fam, edges)
-    fk = RB.free_kernel(lay, keep)
+    fk = RB.free_kernel(lay, keep, low_eta_binned=eta_binned)
     n, nr = lay.n_eta, lay.n_reported
     kept = np.nonzero(keep)[0]
     low = [j for j, c in enumerate(lay.column_labels) if c.startswith("gen 40-50")]
     t, t2 = lay.truth
-    prior = np.concatenate([t[kept], [t[low].sum()]])
-    t2f = np.concatenate([t2[kept], [t2[low].sum()]])
     mig2 = lay.migration[1][fk.rows]
-    c = np.column_stack([mig2[:, kept], mig2[:, low].sum(1)])
+    if eta_binned:
+        prior = np.concatenate([t[kept], t[low]])
+        t2f = np.concatenate([t2[kept], t2[low]])
+        c = np.column_stack([mig2[:, kept], mig2[:, low]])
+    else:
+        prior = np.concatenate([t[kept], [t[low].sum()]])
+        t2f = np.concatenate([t2[kept], [t2[low].sum()]])
+        c = np.column_stack([mig2[:, kept], mig2[:, low].sum(1)])
     m, m2 = lay.measured
-    return Model(fk.kernel, fk.background, prior, m[fk.rows], m2[fk.rows], t2f, c, fk.rows, n, len(kept), kept, lay)
+    return Model(fk.kernel, fk.background, prior, m[fk.rows], m2[fk.rows], t2f, c, fk.rows, n, len(kept), kept, lay,
+                 n_low_free=len(low) if eta_binned else 1)
+
+
+def low_free_block(model: Model):
+    """Free-column indices of the low gen 40-50 GeV truth (pTave 45-50): one column or one per eta bin."""
+    return np.arange(model.n_reported_free, model.n_reported_free + model.n_low_free)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -622,24 +640,34 @@ class SuiteConfig:
     selected_k: int | None = None              # common k (set after both directions are scanned)
 
 
+def block_comparison(u, t, v_diff, b, interval, cells):
+    """Yield chi2, normalised-shape chi2 (ndf - 1), shape ratios and pulls over the free columns ``b``."""
+    c_y, n_y, p_y = chi2(u[b] - t[b], v_diff[np.ix_(b, b)])
+    su, st, vs = shape_comparison(u, t, v_diff, b)
+    c_s, n_s, p_s = chi2(su - st, vs, ndf_reduce=1)
+    sig = np.sqrt(np.clip(np.diag(vs), 0, None))
+    integral = (u[b].sum() - t[b].sum()) / np.sqrt(v_diff[np.ix_(b, b)].sum())
+    return dict(interval=interval, chi2_yield=c_y, ndf_yield=n_y, p_yield=p_y,
+                chi2_shape=c_s, ndf_shape=n_s, p_shape=p_s,
+                shape_pull_rms=float(np.sqrt(np.mean(((su - st) / np.where(sig > 0, sig, 1)) ** 2))),
+                shape_pull_max=float(np.max(np.abs((su - st) / np.where(sig > 0, sig, 1)))),
+                integral_pull=float(integral), ratio=su / st,
+                ratio_err=np.where(st > 0, sig / st, 0), cells=cells)
+
+
 def interval_comparison(model: Model, edges, u, t, v_diff):
     """Per interval: yield chi2 and normalised-shape chi2 (ndf - 1), shape ratios and pulls."""
-    rows = []
-    for i, b in enumerate(interval_blocks(model, edges)):
-        if len(b) == 0:
-            continue
-        c_y, n_y, p_y = chi2(u[b] - t[b], v_diff[np.ix_(b, b)])
-        su, st, vs = shape_comparison(u, t, v_diff, b)
-        c_s, n_s, p_s = chi2(su - st, vs, ndf_reduce=1)
-        sig = np.sqrt(np.clip(np.diag(vs), 0, None))
-        integral = (u[b].sum() - t[b].sum()) / np.sqrt(v_diff[np.ix_(b, b)].sum())
-        rows.append(dict(interval=(edges[i], edges[i + 1]), chi2_yield=c_y, ndf_yield=n_y, p_yield=p_y,
-                         chi2_shape=c_s, ndf_shape=n_s, p_shape=p_s,
-                         shape_pull_rms=float(np.sqrt(np.mean(((su - st) / np.where(sig > 0, sig, 1)) ** 2))),
-                         shape_pull_max=float(np.max(np.abs((su - st) / np.where(sig > 0, sig, 1)))),
-                         integral_pull=float(integral), ratio=su / st,
-                         ratio_err=np.where(st > 0, sig / st, 0), cells=model.kept[b]))
-    return rows
+    return [block_comparison(u, t, v_diff, b, (edges[i], edges[i + 1]), model.kept[b])
+            for i, b in enumerate(interval_blocks(model, edges)) if len(b)]
+
+
+def low_block_comparison(model: Model, u, t, v_diff):
+    """The same comparison for the eta-binned low truth (pTave 45-50 GeV); None if it is eta integrated."""
+    if model.n_low_free < 2:
+        return None
+    b = low_free_block(model)
+    b = b[(t[b] > 0) & (model.kernel[:, b].sum(0) > 0)]     # filled in the test truth and in the training kernel
+    return block_comparison(u, t, v_diff, b, (45.0, 50.0), b - model.n_reported_free)
 
 
 def refold_check(model: Model, u, y, y_sumw2, exposure, n_eta):
@@ -648,6 +676,55 @@ def refold_check(model: Model, u, y, y_sumw2, exposure, n_eta):
     low = np.arange(len(model.rows))[model.rows < n_eta]
     r = (y[low] - pred[low]) / np.sqrt(np.where(y_sumw2[low] > 0, y_sumw2[low], 1))
     return float(r @ r), len(low), r
+
+
+def refold_blocks(model: Model, edges):
+    """Row positions of each reco block: ('45-50', low block) then one entry per reported pT interval.
+
+    Reco row ids follow ``response_binning.extended_flatten``: ids < n_eta are the low reco block, id
+    n_eta * (1 + i) + j is eta bin j of interval i. Masked cells are absent from ``model.rows``.
+    """
+    n = model.n_eta
+    pos = np.arange(len(model.rows))
+    out = [("45-50 (reco low block)", pos[model.rows < n])]    # native bin 40-50; pTave >= 45 by selection
+    iv = (model.rows - n) // n
+    for i in range(len(edges) - 1):
+        out.append((f"{edges[i]:g}-{edges[i + 1]:g}", pos[(model.rows >= n) & (iv == i)]))
+    return out
+
+
+def refold_residuals(model: Model, u, y, y_sumw2, exposure):
+    """Refolded prediction K u + e b (fakes and MC-fixed columns included) and diagonal-variance residuals."""
+    pred = model.kernel @ u + exposure * model.background
+    sig = np.sqrt(np.where(y_sumw2 > 0, y_sumw2, 1))
+    return pred, (np.asarray(y) - pred) / sig
+
+
+def refold_table(model: Model, edges, u, y, y_sumw2, exposure, toy_u, toy_y, toy_sumw2):
+    """Refold test in every reco block and over all rows, calibrated with toys.
+
+    The statistic per block is the diagonal-variance chi2 of (y - K u - e b). Because u is estimated from y,
+    the statistic is not chi2-distributed; its null distribution is taken from toys (``toy_y``: toy measured
+    vectors around the training expectation, ``toy_u``: their unfolded vectors at the same k, ``toy_sumw2``: the
+    variance used for every toy). p = (1 + #toys with chi2 >= observed) / (n_toys + 1).
+    Returns (rows, residuals): one dict per block plus 'all rows', and the per-row observed residuals.
+    """
+    pred, r = refold_residuals(model, u, y, y_sumw2, exposure)
+    toy_pred = np.asarray(toy_u) @ model.kernel.T + exposure * model.background
+    toy_r = (np.asarray(toy_y) - toy_pred) / np.sqrt(np.where(toy_sumw2 > 0, toy_sumw2, 1))
+    rows = []
+    blocks = refold_blocks(model, edges) + [("all rows", np.arange(len(model.rows)))]
+    for label, b in blocks:
+        if len(b) == 0:
+            continue
+        c = float(r[b] @ r[b])
+        cal = np.einsum("ij,ij->i", toy_r[:, b], toy_r[:, b])
+        y_b = float(np.sum(np.asarray(y)[b]))
+        rows.append(dict(block=label, chi2=c, ndf=len(b), toy_median=float(np.median(cal)),
+                         p_toy=float((1 + np.sum(cal >= c)) / (len(cal) + 1)),
+                         integral_ratio=float(pred[b].sum() / y_b) if y_b > 0 else np.nan,
+                         max_abs_residual=float(np.max(np.abs(r[b])))))
+    return rows, r
 
 
 # --------------------------------------------------------------------------------------------------

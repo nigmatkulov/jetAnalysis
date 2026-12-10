@@ -164,5 +164,102 @@ class ToyAndBottomLineTest(unittest.TestCase):
         self.assertLess(abs(res["unfolded"]["power"] - 0.05), 0.02)
 
 
+
+class LowEtaBinnedTest(unittest.TestCase):
+    """Eta-binned low (gen 40-50, pTave 45-50) truth columns versus the eta-integrated column."""
+
+    @classmethod
+    def setUpClass(cls):
+        ev = toy_events(n=8000, seed=21)
+        ev["gcat"] = np.where((ev["gpt"] >= 45) & (np.abs(ev["geta"]) <= 1.9), 2, 1)   # fiducial from 45 GeV
+        cls.fam = build_family(ev, "nominal", "full")
+        cls.edges = [50, 70, 100, 150, 200]
+        lay = RB.extended_flatten(cls.fam, cls.edges)
+        cls.keep = np.ones(lay.n_reported, bool)
+        cls.m_int = MC.build_model(cls.fam, cls.edges, cls.keep, low_eta_binned=False)
+        cls.m_eta = MC.build_model(cls.fam, cls.edges, cls.keep, low_eta_binned=True)
+
+    def test_shapes_and_folding_agree(self):
+        mi, me = self.m_int, self.m_eta
+        self.assertEqual(mi.n_low_free, 1)
+        self.assertEqual(me.n_low_free, me.n_eta)
+        lo = MC.low_free_block(me)
+        self.assertAlmostEqual(me.prior[lo].sum(), mi.prior[-1], places=8)
+        np.testing.assert_allclose(me.kernel[:, lo] @ me.prior[lo], mi.kernel[:, -1] * mi.prior[-1], rtol=1e-10)
+        np.testing.assert_allclose(me.background, mi.background, rtol=1e-12)
+        np.testing.assert_allclose(me.kernel @ me.prior + me.background, mi.kernel @ mi.prior + mi.background,
+                                   rtol=1e-10)
+
+    def test_technical_closure(self):
+        me = self.m_eta
+        est, _ = MC.unfold_model(me, me.measured, 3, 1.0)
+        ok = me.prior > 0
+        np.testing.assert_allclose(est[-1][ok], me.prior[ok], rtol=1e-10)
+
+    def test_low_block_comparison(self):
+        me, mi = self.m_eta, self.m_int
+        self.assertIsNone(MC.low_block_comparison(mi, mi.prior, mi.prior, np.eye(mi.prior.size)))
+        row = MC.low_block_comparison(me, me.prior, me.prior, np.diag(np.abs(me.prior) + 1))
+        self.assertEqual(row["interval"], (45.0, 50.0))
+        self.assertAlmostEqual(row["chi2_yield"], 0.0, places=10)
+
+    def test_reported_identical_at_k1_only(self):
+        me, mi = self.m_eta, self.m_int
+        y = me.measured * (1 + 0.05 * np.sin(np.arange(me.measured.size)))     # not a fixed point
+        ue = MC.unfold_model(me, y, 3, 1.0)[0]
+        ui = MC.unfold_model(mi, y, 3, 1.0)[0]
+        n = me.n_reported_free
+        np.testing.assert_allclose(ue[0][:n], ui[0][:n], rtol=1e-12)
+        self.assertGreater(np.max(np.abs(ue[2][:n] / ui[2][:n] - 1)), 1e-9)
+
+
+class RefoldTest(unittest.TestCase):
+    """Refold test in every reco block (low block plus each pT interval)."""
+
+    def setUp(self):
+        n_eta, n_int = 3, 2
+        rows = np.array([0, 1, 2, 3, 5, 6, 7, 8])          # row id 4 (interval 0, eta 1) is masked
+        rng = np.random.default_rng(11)
+        k = rng.uniform(0.1, 1.0, (len(rows), 4)) * 0.2
+        self.model = types.SimpleNamespace(kernel=k, background=rng.uniform(1, 3, len(rows)),
+                                           rows=rows, n_eta=n_eta)
+        self.edges = [50.0, 60.0, 70.0]
+        self.u = rng.uniform(100, 200, 4)
+        self.e = 0.5
+        self.y = k @ self.u + self.e * self.model.background
+        self.n_int = n_int
+
+    def test_blocks_partition_rows(self):
+        blocks = MC.refold_blocks(self.model, self.edges)
+        self.assertEqual([lab for lab, _ in blocks], ["45-50 (reco low block)", "50-60", "60-70"])
+        np.testing.assert_array_equal(blocks[0][1], [0, 1, 2])
+        np.testing.assert_array_equal(blocks[1][1], [3, 4])      # row ids 3 and 5
+        np.testing.assert_array_equal(blocks[2][1], [5, 6, 7])   # row ids 6, 7, 8
+        allpos = np.sort(np.concatenate([b for _, b in blocks]))
+        np.testing.assert_array_equal(allpos, np.arange(len(self.model.rows)))
+
+    def test_low_block_matches_legacy_check(self):
+        y = self.y * 1.03
+        w2 = np.abs(y)
+        legacy, ndf, _ = MC.refold_check(self.model, self.u, y, w2, self.e, self.model.n_eta)
+        rows, _ = MC.refold_table(self.model, self.edges, self.u, y, w2, self.e,
+                                  self.u[None, :], self.y[None, :], w2)
+        self.assertAlmostEqual(rows[0]["chi2"], legacy, places=10)
+        self.assertEqual(rows[0]["ndf"], ndf)
+        self.assertEqual(rows[-1]["block"], "all rows")
+        self.assertAlmostEqual(rows[-1]["chi2"], sum(r["chi2"] for r in rows[:-1]), places=8)
+
+    def test_exact_refold_and_detection(self):
+        w2 = np.abs(self.y)
+        rng = np.random.default_rng(5)
+        toy_y = self.y + rng.normal(0, 1, (400, len(self.y))) * np.sqrt(w2)
+        toy_u = np.broadcast_to(self.u, (400, self.u.size))
+        rows, r = MC.refold_table(self.model, self.edges, self.u, self.y, w2, self.e, toy_u, toy_y, w2)
+        np.testing.assert_allclose(r, 0, atol=1e-12)
+        self.assertTrue(all(x["p_toy"] > 0.99 for x in rows))
+        shifted = self.y + 6 * np.sqrt(w2)
+        rows, _ = MC.refold_table(self.model, self.edges, self.u, shifted, w2, self.e, toy_u, toy_y, w2)
+        self.assertTrue(all(x["p_toy"] < 0.01 for x in rows))
+
 if __name__ == "__main__":
     unittest.main()

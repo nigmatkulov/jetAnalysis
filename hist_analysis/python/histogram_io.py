@@ -579,3 +579,10 @@ def histogram_exists(filename: str,
         return root_file.Get(histogram_name) is not None
     finally:
         root_file.Close()
+
+
+# Data run matching an MC orientation label (steps/00_analysis_contract/README.md, "Authoritative orientation
+# contract"; confirmed by the analyst 2026-12-09): data labelled Pb-going uses the same etaCM mapping (eta - shift) and
+# JEC as p-going MC, and data p-going goes with Pb-going MC. Use this whenever MC of one label is compared or unfolded
+# together with data.
+DATA_DIRECTION_FOR_MC = {"Pbgoing": "pgoing", "pgoing": "Pbgoing"}

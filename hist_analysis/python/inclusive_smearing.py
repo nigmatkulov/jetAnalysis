@@ -123,6 +123,18 @@ def eta_distribution(hist, pt_range, name, rebin=1):
     return proj
 
 
+def normalise_shape(hist, abs_eta, name):
+    """Copy of an eta distribution scaled to unit integral (bin widths included) over |eta| < abs_eta."""
+    axis = hist.GetXaxis()
+    first, last = axis.FindBin(-abs_eta + EPS), axis.FindBin(abs_eta - EPS)
+    area = hist.Integral(first, last, "width")
+    out = hist.Clone(name)
+    out.SetDirectory(0)
+    if area > 0:
+        out.Scale(1.0 / area)
+    return out
+
+
 def fb_ratio(hist, pt_range, name, rebin=1):
     """N(+|eta|)/N(-|eta|) in the pT range (forward = positive eta of the chosen frame)."""
     first, last = _bin_range(hist.GetXaxis(), *pt_range)
@@ -162,67 +174,94 @@ def _plt():
     return plt, hep
 
 
-def plot_overlay_ratio(hists: dict, curve_list, *, xlabel, ylabel, logy, xlim, ratio_ylim, text, path,
-                       right_label, logx=False, save_png=False):
-    """Overlay (top) and ratio to reco (bottom)."""
-    plt, hep = _plt()
-    fig, (ax, rax) = plt.subplots(2, 1, figsize=(10, 10), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.4)))
-    reco = hists["reco"]
+DEFAULT_RATIO_Y_RANGE = (0.7, 1.3)     # every "ratio to reco" panel
+DEFAULT_FB_Y_RANGE = (0.75, 1.25)      # forward/backward overlay
+DEFAULT_MARKER_SIZE = 8.0
+
+
+def common_y_range(hist_groups, *, logy, xlim=None, headroom=None):
+    """One y range for all histograms of a type: ``hist_groups`` is an iterable of {label: TH1}.
+
+    Only positive, finite bin contents inside ``xlim`` count. Log scale: [min/3, max*headroom]
+    (headroom 30 by default, room for the label and legend); linear: [0, max*headroom] (1.45).
+    """
+    low, high = np.inf, 0.0
+    for group in hist_groups:
+        for hist in group.values():
+            edges, values, _ = arrays(hist)
+            centres = 0.5 * (edges[1:] + edges[:-1])
+            sel = np.isfinite(values) & (values > 0)
+            if xlim is not None:
+                sel &= (centres > xlim[0]) & (centres < xlim[1])
+            if sel.any():
+                low, high = min(low, values[sel].min()), max(high, values[sel].max())
+    if not np.isfinite(low) or high <= 0:
+        return None
+    if logy:
+        return (low / 3.0, high * (headroom or 30.0))
+    return (0.0, high * (headroom or 1.45))
+
+
+def _decorate(ax, rax, *, text, right_label, ratio_ylim, ylim, xlim):
+    """Selection label in the top-left corner, legend top right, shared ratio style."""
+    import mplhep as hep
+    rax.axhline(1.0, color="k", lw=0.8)
+    for y in (0.9, 1.1):
+        rax.axhline(y, color="0.6", lw=0.6, ls=":")
+    rax.set_ylim(*ratio_ylim)
+    rax.set_ylabel("ratio to reco", fontsize=18)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    ax.text(0.04, 0.95, text, transform=ax.transAxes, fontsize=17, va="top", ha="left")
+    ax.legend(fontsize=14, loc="upper right")
+    hep.cms.label("", data=False, ax=ax, rlabel=right_label, fontsize=17)
+
+
+def _draw(ax, rax, hists, curve_list, reference, marker_size):
     for curve in curve_list:
         edges, values, errors = arrays(hists[curve.label])
         centres = 0.5 * (edges[1:] + edges[:-1])
         ok = values > 0
         ax.errorbar(centres[ok], values[ok], errors[ok], xerr=0.5 * np.diff(edges)[ok], fmt=curve.marker,
-                    color=curve.color, ms=4, lw=1, label=curve.label)
+                    color=curve.color, ms=marker_size, lw=1.2, label=curve.label,
+                    zorder=5 if curve.label == "reco" else 3)       # reco on top
         if curve.label != "reco":
-            e, r, re = ratio_arrays(hists[curve.label], reco)
-            c = 0.5 * (e[1:] + e[:-1])
-            rax.errorbar(c, r, re, xerr=0.5 * np.diff(e), fmt=curve.marker, color=curve.color, ms=4, lw=1)
-    rax.axhline(1.0, color="k", lw=0.8)
-    for y in (0.9, 1.1):
-        rax.axhline(y, color="0.6", lw=0.6, ls=":")
+            e, r, re = ratio_arrays(hists[curve.label], reference)
+            rax.errorbar(0.5 * (e[1:] + e[:-1]), r, re, xerr=0.5 * np.diff(e), fmt=curve.marker,
+                         color=curve.color, ms=marker_size, lw=1.2)
+
+
+def plot_overlay_ratio(hists: dict, curve_list, *, xlabel, ylabel, logy, xlim, text, path, right_label,
+                       ylim=None, ratio_ylim=DEFAULT_RATIO_Y_RANGE, logx=False,
+                       marker_size=DEFAULT_MARKER_SIZE, save_png=False):
+    """Overlay (top) and ratio to reco (bottom). ``text`` (the selection) goes in the top-left corner."""
+    plt, _ = _plt()
+    fig, (ax, rax) = plt.subplots(2, 1, figsize=(10, 10), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.4)))
+    _draw(ax, rax, hists, curve_list, hists["reco"], marker_size)
     if logy:
         ax.set_yscale("log")
     if logx:
         ax.set_xscale("log")
-    ax.set_xlim(*xlim)
-    rax.set_ylim(*ratio_ylim)
     ax.set_ylabel(ylabel)
-    rax.set_ylabel("ratio to reco", fontsize=18)
     rax.set_xlabel(xlabel)
-    ax.legend(fontsize=14, loc="best")
-    ax.text(0.04, 0.05 if not logy else 0.05, text, transform=ax.transAxes, fontsize=15, va="bottom")
-    hep.cms.label("", data=False, ax=ax, rlabel=right_label, fontsize=17)
+    _decorate(ax, rax, text=text, right_label=right_label, ratio_ylim=ratio_ylim, ylim=ylim, xlim=xlim)
     fig.tight_layout()
     return _save(fig, path, save_png)
 
 
-def plot_fb(ratios: dict, curve_list, *, xlabel, text, path, right_label, ylim=None, xmax=None, save_png=False):
-    """F/B overlay (top) and ratio to reco F/B (bottom)."""
-    plt, hep = _plt()
+def plot_fb(ratios: dict, curve_list, *, xlabel, text, path, right_label, ylim=DEFAULT_FB_Y_RANGE,
+            ratio_ylim=DEFAULT_RATIO_Y_RANGE, xmax=None, marker_size=DEFAULT_MARKER_SIZE, save_png=False):
+    """F/B overlay (top) and ratio to the reco F/B (bottom); selection in the top-left corner."""
+    plt, _ = _plt()
     fig, (ax, rax) = plt.subplots(2, 1, figsize=(10, 10), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.4)))
-    for curve in curve_list:
-        edges, values, errors = arrays(ratios[curve.label])
-        centres = 0.5 * (edges[1:] + edges[:-1])
-        ok = values > 0
-        ax.errorbar(centres[ok], values[ok], errors[ok], xerr=0.5 * np.diff(edges)[ok], fmt=curve.marker,
-                    color=curve.color, ms=4, lw=1, label=curve.label)
-        if curve.label != "reco":
-            e, r, re = ratio_arrays(ratios[curve.label], ratios["reco"])
-            rax.errorbar(0.5 * (e[1:] + e[:-1]), r, re, xerr=0.5 * np.diff(e), fmt=curve.marker, color=curve.color,
-                         ms=4, lw=1)
-    rax.axhline(1.0, color="k", lw=0.8)
-    if ylim:
-        ax.set_ylim(*ylim)
-    rax.set_ylim(0.8, 1.2)
-    if xmax is not None:
-        ax.set_xlim(0., xmax)
+    _draw(ax, rax, ratios, curve_list, ratios["reco"], marker_size)
+    ax.axhline(1.0, color="0.6", lw=0.6, ls=":")
     ax.set_ylabel("forward / backward")
-    rax.set_ylabel("ratio to reco", fontsize=18)
     rax.set_xlabel(xlabel)
-    ax.legend(fontsize=14)
-    ax.text(0.04, 0.05, text, transform=ax.transAxes, fontsize=15)
-    hep.cms.label("", data=False, ax=ax, rlabel=right_label, fontsize=17)
+    _decorate(ax, rax, text=text, right_label=right_label, ratio_ylim=ratio_ylim, ylim=ylim,
+              xlim=None if xmax is None else (0.0, xmax))
     fig.tight_layout()
     return _save(fig, path, save_png)
 

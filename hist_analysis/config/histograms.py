@@ -4,7 +4,7 @@ from __future__ import annotations
 
 SINGLE_JET_PT_BINS = [(50, 80), (180, 200), (400, 500)]
 DIJET_PTAVE_BINS = [
-    (50, 60), (60, 70), (70, 80), (80, 90), (90, 100),
+    (40, 50), (50, 60), (60, 70), (70, 80), (80, 90), (90, 100),
     (100, 110), (110, 120), (120, 130), (130, 140), (140, 150),
     (150, 160), (160, 180), (180, 200), (200, 250), (250, 300),
     (300, 500), (500, 1000),
@@ -13,7 +13,7 @@ COMMON_ETA_CM_RANGE = (-1.9, 1.9)
 DIJET_DELTA_PHI_SELECTION_LABEL = "|#Delta#phi| > 2#pi/3"
 
 # Compact bins for fast notebook checks; canonical bins remain user-tweakable.
-TEST_SINGLE_JET_PT_BINS = [(50, 80), (180, 200), (400, 500)]
+TEST_SINGLE_JET_PT_BINS = [(30, 50), (50, 80), (80, 120), (180, 200), (400, 500)]
 TEST_DIJET_PTAVE_BINS = [(50, 100), (100, 180), (180, 300), (300, 500), (500, 1000)]
 
 DIJET_ETA_CUTS = (1.5, 1.6, 1.7, 1.8, 1.9, 2.4, 2.5, 3.0)
@@ -65,19 +65,26 @@ def trigger_dijet_bins(normal_bins: dict, mode: str = 'normal') -> dict:
             for trigger in normal_bins}
 
 
+# Single-jet test-trigger assignment (user decision, 2026-11-28): an interval takes the trigger
+# whose range contains its LOWER bound: pT < 80 MinimumBias, 80-100 Jet60, 100-120 Jet80,
+# >= 120 Jet100. A broad interval therefore uses the trigger that starts at its lower bound.
+SINGLE_JET_TEST_TRIGGER_UPPER_BOUNDS = ((80., 'MinimumBias'), (100., 'Jet60'), (120., 'Jet80'),
+                                        (float('inf'), 'Jet100'))
+
+
+def single_jet_test_trigger(interval) -> str:
+    """Trigger of a single-jet test interval, chosen by its lower pT bound."""
+    low = float(interval[0])
+    return next(trigger for upper, trigger in SINGLE_JET_TEST_TRIGGER_UPPER_BOUNDS if low < upper)
+
+
 def trigger_single_jet_bins(normal_bins: dict, mode: str = 'normal') -> dict:
-    """Use existing single-jet test intervals within confirmed trigger ranges."""
+    """Assign single-jet test intervals to triggers by their lower bound (see above)."""
     if mode in {'normal', 'standard'}:
         return {trigger: list(intervals) for trigger, intervals in normal_bins.items()}
     if mode != 'test':
         raise ValueError(f'Unknown single-jet binning {mode!r}; use normal or test')
-    assigned = {}
-    for interval in TEST_SINGLE_JET_PT_BINS:
-        triggers = {trigger for (low, high), trigger in TEST_DIJET_TRIGGER_BY_INTERVAL.items()
-                    if low <= interval[0] and interval[1] <= high}
-        if len(triggers) != 1:
-            raise ValueError(f'No unique confirmed test trigger for single-jet bin {interval}')
-        assigned[interval] = triggers.pop()
+    assigned = {interval: single_jet_test_trigger(interval) for interval in TEST_SINGLE_JET_PT_BINS}
     aliases = {'mb': 'MinimumBias', 'jet60': 'Jet60', 'jet80': 'Jet80', 'jet100': 'Jet100'}
     return {trigger: [interval for interval in TEST_SINGLE_JET_PT_BINS
                       if assigned[interval] == aliases.get(trigger, trigger)]

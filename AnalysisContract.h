@@ -46,6 +46,34 @@ inline bool passesDijetSelection(float leadingPt, float subleadingPt,
            std::abs(deltaPhi) >= kTwoPiOverThree;
 }
 
+// Reco control regions for the extended unfolding (additive; the signal region is
+// unchanged). Same global leading two jets, same |eta_CM| <= etaMax for both jets
+// and |deltaPhi| >= 2pi/3 as the signal region; only the pT thresholds are relaxed.
+// The 30-35 GeV sublead slice is booked separately because the per-sample JES/JER
+// parametrisation is clamped below 30.5 GeV, so the analysis can drop or vary it.
+constexpr float kRelaxedLeadingJetPtMin = 40.f;
+constexpr float kRelaxedSubleadingJetPtMin = 30.f;
+constexpr float kRelaxedSubleadingJetPtSplit = 35.f;
+constexpr int kNDijetRegions = 5;
+
+// 0 = none of the regions;
+// 1 = signal region (identical to passesDijetSelection);
+// 2 = lead >= 50, 35 <= sublead < 40;   3 = lead >= 50, 30 <= sublead < 35;
+// 4 = 40 <= lead < 50, sublead >= 35;   5 = 40 <= lead < 50, 30 <= sublead < 35.
+// Boundaries are inclusive at the lower edge, as in passesDijetSelection.
+inline int dijetRegion(float leadingPt, float subleadingPt,
+                       float leadingEtaCM, float subleadingEtaCM,
+                       float deltaPhi, float etaMax) {
+    if (!(std::abs(leadingEtaCM) <= etaMax && std::abs(subleadingEtaCM) <= etaMax &&
+          std::abs(deltaPhi) >= kTwoPiOverThree)) return 0;
+    if (!(leadingPt >= kRelaxedLeadingJetPtMin && subleadingPt >= kRelaxedSubleadingJetPtMin)) return 0;
+    const bool highLead = leadingPt >= kLeadingJetPtMin;
+    if (highLead && subleadingPt >= kSubleadingJetPtMin) return 1;
+    const bool highSub = subleadingPt >= kRelaxedSubleadingJetPtSplit;
+    if (highLead) return highSub ? 2 : 3;
+    return highSub ? 4 : 5;
+}
+
 } // namespace analysis_contract
 
 #endif
